@@ -1,6 +1,6 @@
 # PROJECT-CONTEXT: DICOM Modality Emulator
 
-Last refreshed: 2026-12-30 (phase 0). Update this file when the architecture or commands change.
+Last refreshed: 2026-12-30 (phase 0 complete). Update this file when the architecture or commands change.
 
 ## What it is
 
@@ -8,7 +8,7 @@ A desktop application for Linux and Windows that behaves like DICOM imaging equi
 network. It is meant for testing RIS, PACS and CVIS systems without a real scanner.
 It is a test tool, not a medical device: everything it generates is synthetic.
 
-**Status: phase 0. Only an empty window exists.** Everything marked "planned" below is not built.
+**Status: phase 0 complete. Only an empty window exists.** Everything marked "planned" below is not built.
 
 ## Stack
 
@@ -31,22 +31,17 @@ It is a test tool, not a medical device: everything it generates is synthetic.
 | `src/modality/`, `src/synth/` | Per-modality profiles; synthetic pixels and waveforms | planned, phases 3, 4 |
 | `src/config.rs` | Stations and peers (TOML); exams as DICOM files + JSON | planned |
 
-## Phases
+## Roadmap and progress
 
-| # | Scope |
-|---|---|
-| 0 | Repository, CI, empty window |
-| 1 | DIMSE layer, C-ECHO, C-STORE, listener |
-| 2 | Worklist, MPPS, storage commitment, exam state machine |
-| 3 | UI with CT, DX, US, ECG, XA and hemodynamics (HD) |
-| 4 | Remaining modalities; template replay of any DICOM file |
-| 5 | Query/Retrieve, instance availability notification, print, DICOMDIR |
-| 6 | TLS, user identity, extra compression |
-| 7 | Installers, user guide, conformance statement |
+The phases, their tasks and their progress live in `README.md`; do not copy them here.
+When a task is **verified**, tick its box in the same commit and update the phase's count in the
+Status table. Code that is written but not verified stays unticked. Add new tasks as they appear.
 
-A command-line mode, for automated tests of FireRIS and FireCVIS, is approved; its phase is not fixed.
-Release builds on Windows have no console (`windows_subsystem` in `src/main.rs`), so that mode has
-to attach to the parent console or ship as a second binary.
+Decided: the command-line mode, for automated tests of FireRIS and FireCVIS, is a second executable
+in the same package, built in phase 2. It cannot be part of the main one: Windows release builds of
+the application have no console (`windows_subsystem` in `src/main.rs`), so scripts could not rely on
+its output and exit codes. Phase 1 therefore puts the DICOM code in a library (`src/lib.rs`) that
+both executables use.
 
 Out of scope: DICOMweb, UPS, fault injection.
 
