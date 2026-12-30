@@ -9,9 +9,7 @@ use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::open_file;
-use modality_emulator::dimse::{
-    Dataset, Operation, command_field, request, response, u16_of, uid_of,
-};
+use modality_emulator::dimse::{Dataset, Operation, command_field, response, u16_of, uid_of};
 use modality_emulator::scp::Event;
 use modality_emulator::scu::{self, Query};
 use modality_emulator::workflow::{Exam, ImageState, StepState};
@@ -51,7 +49,7 @@ fn the_worklist_query_asks_for_the_station_and_returns_every_item() {
     let query = Query {
         station: Some("CT1".into()),
         modality: Some("CT".into()),
-        date: Some("20270102".into()),
+        date: Some("20200102".into()),
         accession: None,
     };
     let found = scu::worklist("CT1", &peer("RIS", port), &query).unwrap();
@@ -73,7 +71,7 @@ fn the_worklist_query_asks_for_the_station_and_returns_every_item() {
     assert_eq!(text(&step, tags::MODALITY), "CT");
     assert_eq!(
         text(&step, tags::SCHEDULED_PROCEDURE_STEP_START_DATE),
-        "20270102"
+        "20200102"
     );
 }
 
@@ -259,15 +257,17 @@ fn an_end_whose_answer_was_lost_can_be_repeated_but_not_changed() {
 /// The RIS never heard of the end, so nothing is decided yet.
 #[test]
 fn an_end_that_could_not_be_sent_can_be_changed() {
+    let (ris, _seen) = fake_ris(vec![], 0);
+    let ris = peer("RIS", ris);
     let mut exam = exam("unsent-end", worklist_item("ISO_IR 192", "A^B"));
-    exam.start(None).unwrap();
+    exam.start(Some(&ris)).unwrap();
     exam.acquire(1).unwrap();
     let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = closed.local_addr().unwrap().port();
     drop(closed);
     assert!(exam.complete(Some(&peer("RIS", port))).is_err());
     exam.acquire(1).unwrap();
-    exam.discontinue(None).unwrap();
+    exam.discontinue(Some(&ris)).unwrap();
 }
 
 /// A RIS that is only busy at the second attempt may still have recorded the first.
@@ -288,12 +288,12 @@ fn a_refusal_after_a_lost_answer_decides_nothing() {
 /// Refused is not lost: the exam goes on, and may end in another way.
 #[test]
 fn an_end_that_was_refused_can_be_changed() {
+    let (port, _seen) = fake_ris(vec![], 0);
     let mut exam = exam("refused-end", worklist_item("ISO_IR 192", "A^B"));
-    exam.start(None).unwrap();
+    exam.start(Some(&peer("RIS", port))).unwrap();
     exam.acquire(1).unwrap();
     let (refusing, _seen) = fake_ris(vec![], 0x0110);
     assert!(exam.complete(Some(&peer("RIS", refusing))).is_err());
-    let (port, _seen) = fake_ris(vec![], 0);
     exam.acquire(1).unwrap();
     exam.discontinue(Some(&peer("RIS", port))).unwrap();
 }
@@ -375,8 +375,35 @@ fn a_refused_step_does_not_advance_the_exam() {
     let error = exam.start(Some(&peer("RIS", port))).unwrap_err();
     assert!(format!("{error:#}").contains("0110"), "{error:#}");
     assert_eq!(exam.step, StepState::Scheduled);
+    assert!(exam.date.is_empty(), "it starts when it does start");
+    exam.start(Some(&peer("RIS", 1))).unwrap_err();
+    assert!(exam.date.is_empty(), "nobody heard of this start");
     let (port, _seen) = fake_ris(vec![], 0);
     exam.start(Some(&peer("RIS", port))).unwrap();
+}
+
+/// The settings may change while an exam is going on.
+#[test]
+fn the_ris_hears_of_the_end_if_and_only_if_it_heard_of_the_start() {
+    let (port, seen) = fake_ris(vec![], 0);
+    let ris = peer("RIS", port);
+    let mut told = exam("told", worklist_item("ISO_IR 192", "A^B"));
+    told.start(Some(&ris)).unwrap();
+    let mut told = Exam::open(told.dir()).unwrap();
+    told.acquire(1).unwrap();
+    told.complete(None).unwrap_err();
+    assert_eq!(told.step, StepState::InProgress);
+    told.complete(Some(&ris)).unwrap();
+    assert_eq!(seen.try_iter().count(), 2);
+
+    let mut untold = exam("untold", worklist_item("ISO_IR 192", "A^B"));
+    untold.start(None).unwrap();
+    untold.acquire(1).unwrap();
+    let image = open_file(untold.image_path(0)).unwrap();
+    let reference = tags::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE;
+    assert!(image.get(reference).is_none(), "there is no such step");
+    untold.complete(Some(&ris)).unwrap();
+    assert_eq!(seen.try_iter().count(), 0);
 }
 
 #[test]
@@ -419,52 +446,6 @@ fn an_image_refused_by_the_archive_is_an_error_and_stays_to_be_sent() {
     let error = exam.store(&peer("PACS", port)).unwrap_err();
     assert!(format!("{error:#}").contains("A700"), "{error:#}");
     assert_eq!(exam.images[0].state, ImageState::Acquired);
-}
-
-fn uid_element(tag: dicom_core::Tag, uid: &str) -> DataElement<Dataset> {
-    DataElement::new(tag, VR::UI, PrimitiveValue::from(uid))
-}
-
-/// The report for a commitment request: all is safe but the last object.
-fn report(asked: &Dataset) -> Reply {
-    let mut objects = asked
-        .get(tags::REFERENCED_SOP_SEQUENCE)
-        .unwrap()
-        .items()
-        .unwrap()
-        .to_vec();
-    let mut lost = objects.pop().unwrap();
-    lost.put(DataElement::new(
-        tags::FAILURE_REASON,
-        VR::US,
-        PrimitiveValue::from(0x0112_u16),
-    ));
-    let data = Dataset::from_element_iter([
-        uid_element(tags::TRANSACTION_UID, &text(asked, tags::TRANSACTION_UID)),
-        DataElement::new(
-            tags::REFERENCED_SOP_SEQUENCE,
-            VR::SQ,
-            DataSetSequence::from(objects),
-        ),
-        DataElement::new(
-            tags::FAILED_SOP_SEQUENCE,
-            VR::SQ,
-            DataSetSequence::from(vec![lost]),
-        ),
-    ]);
-    let class = uids::STORAGE_COMMITMENT_PUSH_MODEL;
-    let mut command = request(
-        Operation::NEventReport,
-        9,
-        class,
-        Some(uids::STORAGE_COMMITMENT_PUSH_MODEL_INSTANCE),
-    );
-    command.put(DataElement::new(
-        tags::EVENT_TYPE_ID,
-        VR::US,
-        PrimitiveValue::from(2_u16),
-    ));
-    (command, Some(data))
 }
 
 fn exam_with_two_stored_images(name: &str) -> Exam {
@@ -513,6 +494,38 @@ fn a_commitment_result_is_kept_and_lost_images_are_sent_again() {
     assert_eq!(exam.images[1].state, ImageState::Stored);
 }
 
+/// An archive may take longer than the user's patience: both requests count, in any order.
+#[test]
+fn a_slow_answer_to_an_earlier_commitment_request_still_counts() {
+    let (sender, asked) = channel();
+    let port = fake_peer(move |command, data| {
+        sender.send(data.unwrap()).unwrap();
+        vec![(response(command, 0).unwrap(), None)]
+    });
+    let mut exam = exam_with_two_stored_images("commit-twice");
+    let (events, _received) = channel();
+    let archive = peer("PACS", port);
+    exam.request_commitment(&archive, &events).unwrap();
+    exam.request_commitment(&archive, &events).unwrap();
+    let transaction = || text(&asked.recv().unwrap(), tags::TRANSACTION_UID);
+    let (first, second) = (transaction(), transaction());
+    let uids: Vec<String> = exam.images.iter().map(|i| i.sop_instance.clone()).collect();
+    let answer = |transaction: &String, safe: &[String], lost: &[String]| Event::Commitment {
+        from: "PACS".into(),
+        transaction: transaction.clone(),
+        committed: safe.to_vec(),
+        failed: lost.iter().map(|uid| (uid.clone(), 0x0112)).collect(),
+    };
+    assert!(exam.record(&answer(&second, &uids, &[])).unwrap());
+    // it was asked before the archive had them, and does not take back what came later
+    assert!(exam.record(&answer(&first, &[], &uids)).unwrap());
+    assert_eq!(exam.count(ImageState::Committed), 2);
+    assert!(
+        !exam.record(&answer(&first, &uids, &[])).unwrap(),
+        "used up"
+    );
+}
+
 /// `early`: the report overtakes the answer to the request, which PS3.7 allows.
 fn commitment_on_the_same_association(name: &str, early: bool) {
     let (sender, seen) = channel();
@@ -524,7 +537,7 @@ fn commitment_on_the_same_association(name: &str, early: bool) {
         }
         let mut replies = vec![
             (response(command, 0).unwrap(), None),
-            report(&data.unwrap()),
+            report(&data.unwrap(), true),
         ];
         if early {
             replies.reverse();
@@ -591,7 +604,7 @@ fn commitment_is_reported_on_a_new_association() {
         .transfer_syntax
         .clone();
     let mut connection = Connection::new(association);
-    let (command, data) = report(&asked.recv().unwrap());
+    let (command, data) = report(&asked.recv().unwrap(), true);
     let data = encode_data(&data.unwrap(), &syntax).unwrap();
     let answer = connection.call(1, &command, Some(&data)).unwrap();
     assert_eq!(u16_of(&answer.command, tags::STATUS).unwrap(), 0);
@@ -703,7 +716,7 @@ fn the_command_line_program_fails_unless_every_image_is_committed() {
                     (response(command, 0xFF00).unwrap(), Some(secret_item())),
                     done,
                 ],
-                0x0130 if reports => vec![done, report(&data.unwrap())],
+                0x0130 if reports => vec![done, report(&data.unwrap(), true)],
                 0x8100 => vec![], // the answer to our report
                 _ => vec![done],
             }
@@ -735,7 +748,7 @@ fn the_command_line_program_lists_the_worklist_and_stores_files() {
     let (code, printed) = cli(&["worklist", &ris]);
     assert_eq!(code, 0, "{printed}");
     let line = printed.lines().nth(1).unwrap();
-    assert_eq!(line, "20270102\t0830\tCT\tACC?1?\tSPS1\t2.25.777");
+    assert_eq!(line, "20200102\t0830\tCT\tACC?1?\tSPS1\t2.25.777");
 
     let (listener, _events) = listener(&dir("cli-store-pacs"));
     let pacs = format!("CT1@127.0.0.1:{}", listener.port());

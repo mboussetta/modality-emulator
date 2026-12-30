@@ -1,0 +1,69 @@
+//! Stations and peers, and the file they are kept in.
+mod common;
+use common::dir;
+
+use modality_emulator::config::Config;
+
+#[test]
+fn there_is_a_station_of_every_kind_to_begin_with() {
+    let config = Config::default();
+    let kinds: Vec<&str> = config
+        .stations
+        .iter()
+        .map(|s| s.modality.as_str())
+        .collect();
+    assert_eq!(kinds, ["CT", "DX", "US", "ECG", "XA", "HD"]);
+    config.check().unwrap();
+    assert!(config.peers.iter().all(|p| p.test_system));
+    let station = &config.stations[0];
+    assert!(config.peer(&station.ris).is_some() && config.peer(&station.pacs).is_some());
+}
+
+#[test]
+fn settings_survive_a_restart() {
+    let dir = dir("config-restart");
+    assert_eq!(Config::load(&dir).unwrap(), None);
+    let mut config = Config::default();
+    config.peers[1].host = "pacs.example".into();
+    config.peers[1].test_system = false;
+    config.stations[0].pacs.clear();
+    config.save(&dir).unwrap();
+    assert_eq!(Config::load(&dir).unwrap(), Some(config));
+}
+
+#[test]
+fn a_damaged_file_is_an_error_and_is_kept() {
+    let dir = dir("config-damaged");
+    std::fs::write(dir.join("config.toml"), "stations = 7").unwrap();
+    Config::load(&dir).unwrap_err();
+    // new settings must not wipe out what may still be repaired by hand
+    Config::default().save(&dir).unwrap();
+    let kept = std::fs::read_to_string(dir.join("config.toml.damaged")).unwrap();
+    assert_eq!(kept, "stations = 7");
+}
+
+#[test]
+fn settings_that_cannot_work_are_refused() {
+    let refused = |what: &str, change: fn(&mut Config)| {
+        let mut config = Config::default();
+        change(&mut config);
+        assert!(config.check().is_err(), "{what}");
+    };
+    refused("no AE title", |c| c.stations[0].ae_title.clear());
+    refused("long AE title", |c| c.stations[0].ae_title = "A".repeat(17));
+    refused("backslash", |c| c.peers[0].ae_title = "A\\B".into());
+    refused("outer space", |c| c.peers[0].ae_title = " A".into());
+    refused("accent", |c| c.stations[0].ae_title = "ÉCHO".into());
+    refused("same AE title twice", |c| {
+        c.stations[1].ae_title = c.stations[0].ae_title.clone();
+    });
+    refused("same name twice", |c| {
+        c.peers[1].name = c.peers[0].name.clone()
+    });
+    refused("no name", |c| c.peers[0].name.clear());
+    refused("no host", |c| c.peers[0].host = " ".into());
+    refused("no port", |c| c.peers[0].port = 0);
+    refused("no listener port", |c| c.listen_port = 0);
+    refused("unknown peer", |c| c.stations[0].ris = "gone".into());
+    refused("unknown kind", |c| c.stations[0].modality = "??".into());
+}

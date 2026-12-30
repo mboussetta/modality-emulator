@@ -26,15 +26,16 @@ Emulates DICOM imaging equipment, for testing a RIS or PACS. Use it with test sy
 
 A PEER is written AE@host:port, such as PACS@192.0.2.10:11112.
 
-exam runs the first exam of the worklist that matches, with synthetic images: it changes that
-order and adds images to that patient. Steps without a peer are left out. store sends files as
+exam runs the first exam of the worklist that matches, with synthetic images or waveforms of its
+modality (CT, DX, US, ECG, XA, HD; plain images for others): it changes that order and adds
+images to that patient. Steps without a peer are left out. store sends files as
 they are.
   --station AE       AE title to use; the worklist is asked for its exams (default MODALITY)
   --any-station      ask the worklist for the exams of every station
   --modality CT      only this modality
   --date DATE        YYYYMMDD, or a range YYYYMMDD-YYYYMMDD (default: any)
   --accession N      only this accession number
-  --images N         number of images to make (default 1)
+  --images N         number of images to make (default: 20 for CT, 2 for US, otherwise 1)
   --discontinue      stop the exam after the images instead of completing it
   --listen PORT      where the archive can deliver the storage commitment result
   --timeout SECONDS  how long to wait for that result (default 60)
@@ -136,7 +137,7 @@ struct ExamPlan {
     mpps: Option<Peer>,
     store: Option<Peer>,
     commit: Option<Peer>,
-    images: u16,
+    images: Option<u16>,
     discontinue: bool,
     listen: Option<u16>,
     timeout: Duration,
@@ -188,7 +189,10 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             mpps: args.peer("--mpps")?,
             store: args.peer("--store")?,
             commit: args.peer("--commit")?,
-            images: args.number("--images", 1)?,
+            images: args
+                .option("--images")
+                .map(|_| args.number("--images", 0))
+                .transpose()?,
             discontinue: args.option("--discontinue").is_some(),
             listen: args
                 .option("--listen")
@@ -198,7 +202,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             dir: args.option("--dir").unwrap_or("exams").into(),
         };
         ensure!(
-            plan.images > 0 || plan.discontinue,
+            plan.images != Some(0) || plan.discontinue,
             "an exam without images cannot be completed"
         );
         ensure!(
@@ -206,7 +210,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             "--commit needs --store"
         );
         ensure!(
-            plan.commit.is_none() || plan.images > 0,
+            plan.commit.is_none() || plan.images != Some(0),
             "--commit needs images"
         );
         return Ok(Command::Exam(Box::new(plan)));
@@ -338,7 +342,8 @@ fn exam(plan: &ExamPlan) -> Result<()> {
     println!("exam: {}", exam.dir().display());
     println!("study: {}", exam.study_uid);
 
-    let (ris, count) = (plan.mpps.as_ref(), usize::from(plan.images));
+    let ris = plan.mpps.as_ref();
+    let count = plan.images.map_or(exam.usual_count(), usize::from);
     exam.start(ris).context("could not start the exam")?;
     println!("exam: started");
     exam.acquire(count)?;
@@ -457,7 +462,7 @@ mod tests {
         };
         assert_eq!(
             (plan.images, plan.listen, plan.timeout.as_secs()),
-            (1, Some(11113), 60)
+            (None, Some(11113), 60)
         );
         assert_eq!(plan.query.station.as_deref(), Some("CT1"));
         assert!(plan.mpps.is_none() && !plan.discontinue);

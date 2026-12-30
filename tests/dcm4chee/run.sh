@@ -38,7 +38,7 @@ JSON
     curl -sS --fail -X POST "$arc/ctrl/reload"
 fi
 
-# schedule CASE CHARSET NAME: a patient and an exam in the worklist
+# schedule CASE CHARSET NAME [MODALITY]: a patient and an exam in the worklist
 schedule() {
     jq -n --arg id "SIM-$run-$1" --arg cs "$2" --arg name "$3" '{
         "00080005": {vr: "CS", Value: [$cs]},
@@ -47,16 +47,16 @@ schedule() {
         "00100030": {vr: "DA", Value: ["19800101"]},
         "00100040": {vr: "CS", Value: ["F"]}}' >"$work/patient.json"
     post dicom+json aets/DCM4CHEE/rs/patients <"$work/patient.json" >/dev/null
-    jq --arg acc "A$run$1" '. + {
+    jq --arg acc "A$run$1" --arg modality "${4:-CT}" '. + {
         "00080050": {vr: "SH", Value: [$acc]},
-        "00321060": {vr: "LO", Value: ["CT thorax"]},
+        "00321060": {vr: "LO", Value: ["\($modality) exam"]},
         "00401001": {vr: "SH", Value: ["RP\($acc[-8:])"]},
         "00400100": {vr: "SQ", Value: [{
-            "00080060": {vr: "CS", Value: ["CT"]},
+            "00080060": {vr: "CS", Value: [$modality]},
             "00400001": {vr: "AE", Value: ["CT1"]},
             "00400002": {vr: "DA", Value: ["20270102"]},
             "00400003": {vr: "TM", Value: ["0830"]},
-            "00400007": {vr: "LO", Value: ["Thorax"]},
+            "00400007": {vr: "LO", Value: [$modality]},
             "00400009": {vr: "SH", Value: ["SP\($acc[-8:])"]}}]}}' "$work/patient.json" |
         post dicom+json aets/WORKLIST/rs/mwlitems >/dev/null
 }
@@ -100,6 +100,17 @@ ISO_IR 100|BÉNARD^Zoé
 ISO_IR 127|بوستة^منير
 NAMES
 same "the number of completed exams" 3 $n
+
+for modality in CT DX US ECG XA HD; do
+    echo "--- usual exam, $modality"
+    schedule $modality "ISO_IR 192" "SIMULATED^$modality" $modality
+    exam $modality --commit "DCM4CHEE@$dicom" --listen $port
+    made=$(sed -n 's/^stored: .* of //p' "$work/$modality.log")
+    same "every object is committed" "committed: $made of $made" "$(tail -1 "$work/$modality.log")"
+    same "the archive has every object, as $modality" "$made $modality" \
+        "$(found 'DCM4CHEE/rs/instances?includefield=all' | jq -r '"\(length) \(.[0]["00080060"].Value[0])"')"
+    ended COMPLETED
+done
 
 echo "--- discontinued exam"
 schedule d "ISO_IR 192" "SIMULATED^STOPPED"

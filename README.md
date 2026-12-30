@@ -9,17 +9,18 @@ images to a production system.
 
 ## Status
 
-Phases 0 to 2 are complete; phase 3 is next. The command-line program runs a full exam (worklist, MPPS,
-storage, storage commitment) and is tested against DCMTK and dcm4chee. Its images are plain
-secondary captures for now, and the application itself is still an empty window.
+Phases 0 to 3 are complete; phase 4 is next. The application and the command-line program run full
+exams (worklist, MPPS, storage, storage commitment) for CT, DX, US and echo, ECG, XA and
+hemodynamics. They are tested against DCMTK and dcm4chee, and the objects pass `dciodvfy`. Other
+modalities get plain secondary captures for now. The screens have been checked on Linux only.
 
 | Phase | Scope | Done |
 |---|---|---|
 | 0 | Project setup | 6 of 6 |
 | 1 | DICOM messaging | 5 of 5 |
 | 2 | Exam workflow | 7 of 7 |
-| 3 | User interface, first modalities | 0 of 12 |
-| 4 | All modalities | 0 of 14 |
+| 3 | User interface, first modalities | 12 of 12 |
+| 4 | All modalities | 0 of 15 |
 | 5 | Further services | 0 of 4 |
 | 6 | Security and compression | 0 of 3 |
 | 7 | Release | 0 of 4 |
@@ -33,11 +34,40 @@ cargo run               # start the application
 cargo test              # run the tests
 cargo test -- --include-ignored   # also exchange messages with DCMTK (needs it in /usr/bin)
 tests/dcm4chee/run.sh   # full exams against a dcm4chee in Docker; "run.sh down" removes it
+tests/dciodvfy.sh       # check the objects of every modality with dciodvfy, in Docker
 cargo build --release   # optimised build, in target/release/
 ```
 
 GitLab CI checks every push and builds both programs for Linux and Windows. Download them from the
-job artifacts. The dcm4chee test is not part of CI: run it by hand before a release.
+job artifacts. The dcm4chee and dciodvfy checks are not part of CI: run them by hand before a release.
+
+## The application
+
+**First launch:** the settings open with the cursor on the host of your RIS. Fill in the systems (AE
+title, host, port), check each with **Test**, and go back to the worklist. There is one station of
+every kind; give them the AE titles that your RIS and PACS know. Changes are saved as you make them.
+
+| To | Clicks |
+|---|---|
+| Run a full exam of the worklist, from start to storage commitment | 1: **Run exam** |
+| Run an exam that nobody has ordered, with a made-up patient | 1: its station, under the title |
+| Go through an exam step by step | 2: **Step by step**, **Start exam**; then Enter for each step |
+| Discontinue an exam | 1: **Discontinue** |
+| Try again after a failure | 1: **Finish**, or the same step again when going step by step |
+| Ask for the worklist again | 1, or F5 |
+
+- The worklist has the exams of today for all stations. Untick **Today only** for the other days.
+- **An exam of the worklist goes to the patient of that order.** The images say "SIMULATED", but
+  they are in that patient's file. ECG and hemodynamics say it in an annotation and in their tags,
+  which not every viewer shows. Untick **Test system** in the settings for any system that has real
+  patients: the application then asks before it sends an exam there.
+- For commitment results, the PACS must know the station's AE title, this computer's address and the
+  port in the settings (11113), unless it answers on the same association.
+- The log has states and UIDs, never a patient's name or ID.
+
+Settings, exams and received objects are in `~/.local/share/modality-emulator` on Linux and
+`%LOCALAPPDATA%\modality-emulator` on Windows. Set `MODALITY_EMULATOR_DIR` to use another folder. The
+exams there have **the patient data of the worklist**; delete their folders when you no longer need them.
 
 ## Command line
 
@@ -60,6 +90,8 @@ order does not stay in progress, but the exit code is 1.
 - A peer is written `AE@host:port`. Steps without a peer are left out.
 - `--station` is the emulator's AE title (default `MODALITY`). Only the exams scheduled for it are
   taken, unless you add `--any-station`.
+- `--images` sets how many objects to make. By default it is what the modality usually makes: 20
+  slices for CT, a still and a cine for US, one object for the others.
 - `--discontinue` stops the exam instead of completing it.
 - For `--commit`, the archive must know the station's AE title, address and `--listen` port, unless it
   answers on the same association.
@@ -112,21 +144,22 @@ A box is ticked only once the task has been verified, not when its code is writt
 
 ### Phase 3: User interface, first modalities
 
-- [ ] Stations and peers setup
-- [ ] Worklist shown on launch, full exam in one click
-- [ ] Unscheduled exam in one click, with a synthetic patient
-- [ ] Step-by-step mode and discontinue
-- [ ] Activity log without patient data
-- [ ] "SIMULATED" mark on every image; confirmation before sending to a non-test peer
-- [ ] CT
-- [ ] DX
-- [ ] US and echo, still and cine
-- [ ] ECG
-- [ ] XA
-- [ ] Hemodynamics (HD)
+- [x] Stations and peers setup
+- [x] Worklist shown on launch, full exam in one click
+- [x] Unscheduled exam in one click, with a synthetic patient
+- [x] Step-by-step mode and discontinue
+- [x] Activity log without patient data
+- [x] "SIMULATED" mark on every image; confirmation before sending to a non-test peer
+- [x] CT
+- [x] DX
+- [x] US and echo, still and cine
+- [x] ECG
+- [x] XA
+- [x] Hemodynamics (HD)
 
 ### Phase 4: All modalities
 
+- [ ] Several series in one exam, for dose reports and PDFs next to images
 - [ ] MR
 - [ ] CR
 - [ ] MG

@@ -1,6 +1,6 @@
 # PROJECT-CONTEXT: DICOM Modality Emulator
 
-Last refreshed: 2026-12-30 (phase 2 complete). Update this file when the architecture or commands change.
+Last refreshed: 2026-12-30 (phase 3 complete). Update this file when the architecture or commands change.
 
 ## What it is
 
@@ -8,8 +8,8 @@ A desktop application for Linux and Windows that behaves like DICOM imaging equi
 network. It is meant for testing RIS, PACS and CVIS systems without a real scanner.
 It is a test tool, not a medical device: everything it generates is synthetic.
 
-**Status: phases 0 to 2 complete.** The command-line program runs full exams; the application is still an
-empty window. Everything marked "planned" below is not built.
+**Status: phases 0 to 3 complete.** The application and the command-line program run full exams for CT,
+DX, US, ECG, XA and hemodynamics (HD).
 
 ## Stack
 
@@ -24,17 +24,23 @@ empty window. Everything marked "planned" below is not built.
 | Path | Role | State |
 |---|---|---|
 | `src/main.rs` | Window startup | exists |
-| `src/lib.rs` | The library, for the application and the command-line program | exists |
 | `src/bin/modality-emulator-cli.rs` | Command-line program: one exam or one service, then exits | exists |
-| `src/ui/` | Worklist, exam, stations and peers, log | planned, phase 3 |
+| `src/lib.rs` | The library that both programs use; all of the below | exists |
+| `src/ui.rs` | The window: worklist, exams, log, settings. No logic of its own | exists |
+| `src/app.rs` | The application without its window: worklist, exams, log; one thread per network job, results through a channel | exists |
+| `src/config.rs` | Stations and peers, in `config.toml`; where the application keeps its files | exists |
+| `src/workflow.rs` | Exam state machine; each exam in a folder: `exam.json` (states, UIDs), `worklist.dcm`, objects | exists |
+| `src/mpps.rs` | Contents of the MPPS messages | exists |
+| `src/modality/` | What each modality makes: `mod.rs` the list of kinds, `image.rs` pixels, `waveform.rs` ECG and pressures | six kinds; more in phase 4 |
 | `src/dimse.rs` | C-* and N-* commands; whole messages over an association | exists |
 | `src/scu.rs` | Outgoing services: echo, store, worklist, MPPS, storage commitment | exists; more in phase 5 |
 | `src/scp.rs` | Listener: echo, store, commitment results | exists |
-| `src/workflow.rs` | Exam state machine; each exam in a folder: `exam.json` (states, UIDs), `worklist.dcm`, images | exists |
-| `src/mpps.rs` | Contents of the MPPS messages | exists |
-| `src/synth.rs` | Synthetic image: one kind, secondary capture | exists |
-| `src/modality/` | Per-modality profiles, pixels and waveforms | planned, phases 3, 4 |
-| `src/config.rs` | Stations and peers (TOML) | planned, phase 3 |
+
+To add a modality: write its `make` function and add a line to `KINDS` in `src/modality/mod.rs`. The
+settings, the window, the SIMULATED test and `tests/dciodvfy.sh` take it from there; what is special
+about it needs its own test in `tests/modalities.rs`.
+
+`tests/ui.rs` drives the window by clicks and keys without a screen, and counts the clicks.
 
 ## Roadmap and progress
 
@@ -53,9 +59,9 @@ Known limits, to lift when a need shows up:
   error: dicom-rs reads only the first set and would garble them. Single sets, UTF-8 included, work.
 - `scu` cannot cancel a query (C-CANCEL); a worklist answer stops at 10 000 items.
 
-Known needs of phase 3: the application's listener serves many exams at once. `Exam::record` says
-whether a commitment result was for that exam, but an exam remembers only its last request, so a
-second request makes it ignore a slow answer to the first.
+- A station has one RIS, for its worklist and its MPPS both, and one PACS, for storage and commitment.
+- An exam has one series. Phase 4 starts with lifting this: a dose report next to images needs its own.
+- The application reads every exam ever made when it starts, and never deletes one.
 
 Out of scope: DICOMweb, UPS, fault injection.
 
@@ -66,17 +72,16 @@ cargo run                                      # start the app
 cargo test
 cargo test -- --include-ignored                # also the exchanges with DCMTK, from /usr/bin
 tests/dcm4chee/run.sh                          # full exams against dcm4chee in Docker; not in CI
+tests/dciodvfy.sh                              # every modality against dciodvfy, in Docker; not in CI
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 cargo build --release
 ```
 
-CI (`.gitlab-ci.yml`) runs all of these except `cargo run` and the dcm4chee test on Linux, and cross-compiles the Windows
+CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two Docker checks, and cross-compiles the Windows
 `.exe` with MinGW. No test runs on Windows itself: check the `.exe` there by hand.
 
 ## Conventions
-
-These also bind the features that are not built yet.
 
 - Tests first. Review by the four roles (PM, architect, developer, QA) before each commit.
 - **Safety:** every generated image carries a burned-in "SIMULATED" mark and says so in its tags.
@@ -85,7 +90,8 @@ These also bind the features that are not built yet.
   accession numbers: scripts need them to choose an exam.) Strip identifiers from imported
   templates. `*.dcm` is git-ignored, but DICOM files without that
   extension are not: check what you stage.
-- **Fewest clicks:** a full scheduled exam is one click. Confirm only irreversible acts.
+- **Fewest clicks:** a full scheduled exam is one click. The only question is before sending to a peer that is
+  not a test system; it starts on Cancel. Settings save themselves and have an undo.
 - Objects are sent and stored as the bytes they came in. They are re-encoded only between Explicit
   and Implicit VR Little Endian, when the peer picks the other one.
 - The listener is open to the network: treat what arrives as hostile (sizes, UIDs used as file names).

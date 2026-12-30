@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use anyhow::{Context, Result, bail, ensure};
+use dicom_core::VR;
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, open_file};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::dimse::{Dataset, Operation};
 use crate::scp::{Event, is_uid};
 use crate::scu::{self, Peer};
-use crate::{mpps, synth};
+use crate::{modality, mpps};
 
 /// The states of a performed procedure step, and one for before it exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,16 +53,23 @@ pub struct Exam {
     pub study_uid: String,
     pub(crate) series_uid: String,
     pub(crate) step_uid: String,
+    /// Frame of reference: what the positions of its slices refer to.
+    #[serde(default = "new_uid")]
+    pub(crate) frame_uid: String,
     /// Start of the exam, as DICOM text. Empty before the first attempt to start.
-    pub(crate) date: String,
-    pub(crate) time: String,
+    pub date: String,
+    pub time: String,
+    /// A RIS may have heard of the start, so it has to hear of the end.
+    pub(crate) told: bool,
     ending: Option<Ending>,
-    transaction: Option<String>,
+    /// Storage commitment requests without an answer.
+    #[serde(default)]
+    transactions: Vec<String>,
     #[serde(skip)]
     dir: PathBuf,
     /// The worklist item.
     #[serde(skip, default = "Dataset::new_empty")]
-    pub(crate) item: Dataset,
+    pub item: Dataset,
 }
 
 /// An end that the RIS was told of. Until it answers it may or may not have recorded it, so only
@@ -75,6 +83,29 @@ struct Ending {
 
 fn new_uid() -> String {
     format!("2.25.{}", uuid::Uuid::new_v4().as_u128())
+}
+
+/// The item of an exam that nobody ordered, for a patient who does not exist.
+pub fn unscheduled(modality: &str) -> Dataset {
+    let id = uuid::Uuid::new_v4().as_u128() % 100_000_000;
+    let description = format!("Unscheduled {modality}");
+    let step = Dataset::from_element_iter([
+        mpps::text(tags::MODALITY, VR::CS, modality),
+        mpps::text(
+            tags::SCHEDULED_PROCEDURE_STEP_DESCRIPTION,
+            VR::LO,
+            &description,
+        ),
+    ]);
+    Dataset::from_element_iter([
+        mpps::text(tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192"),
+        mpps::text(tags::PATIENT_NAME, VR::PN, "SIMULATED^PATIENT"),
+        mpps::text(tags::PATIENT_ID, VR::LO, &format!("SIM-{id:08}")),
+        mpps::text(tags::PATIENT_BIRTH_DATE, VR::DA, "19700101"),
+        mpps::text(tags::PATIENT_SEX, VR::CS, "O"),
+        mpps::text(tags::REQUESTED_PROCEDURE_DESCRIPTION, VR::LO, &description),
+        mpps::sequence(tags::SCHEDULED_PROCEDURE_STEP_SEQUENCE, vec![step]),
+    ])
 }
 
 /// The date and time as DICOM text.
@@ -92,6 +123,17 @@ fn write_file(object: Dataset, sop_class: &str, sop_instance: &str, path: &Path)
         .media_storage_sop_instance_uid(sop_instance)
         .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN);
     object.with_meta(meta)?.write_to_file(path)?;
+    Ok(())
+}
+
+/// Replaces the file in one go, so that a crash leaves the old contents or the new ones.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let partial = path.with_added_extension("part");
+    let mut file = File::create(&partial)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file); // Windows does not rename open files
+    fs::rename(&partial, path)?;
     Ok(())
 }
 
@@ -118,10 +160,12 @@ impl Exam {
             series_uid: new_uid(),
             dir: root.join(&step_uid),
             step_uid,
+            frame_uid: new_uid(),
             date: String::new(),
             time: String::new(),
+            told: false,
             ending: None,
-            transaction: None,
+            transactions: Vec::new(),
             item,
         };
         fs::create_dir_all(&exam.dir)
@@ -146,15 +190,11 @@ impl Exam {
         Ok(exam)
     }
 
-    /// Replaces the file in one go, so that a crash leaves the old state or the new one.
     fn save(&self) -> Result<()> {
-        let partial = self.dir.join("exam.json.part");
-        let mut file = File::create(&partial)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
-        drop(file); // Windows does not rename open files
-        fs::rename(&partial, self.dir.join("exam.json"))?;
-        Ok(())
+        replace_file(
+            &self.dir.join("exam.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )
     }
 
     pub fn dir(&self) -> &Path {
@@ -166,13 +206,18 @@ impl Exam {
             .join(format!("{}.dcm", self.images[index].sop_instance))
     }
 
-    pub(crate) fn modality(&self) -> String {
+    pub fn modality(&self) -> String {
         let step = mpps::scheduled_step(&self.item);
         let modality = step.get(tags::MODALITY).and_then(|e| e.to_str().ok());
         let modality = modality.map(|m| m.trim().to_owned());
         modality
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "OT".into())
+    }
+
+    /// How many objects an exam of this modality has, unless told otherwise.
+    pub fn usual_count(&self) -> usize {
+        modality::kind_of(&self.modality()).usual
     }
 
     /// Performed Procedure Step ID, 14 of the 16 characters it may have.
@@ -192,38 +237,49 @@ impl Exam {
     /// Starts the exam and tells the RIS, if there is one that wants to know.
     pub fn start(&mut self, ris: Option<&Peer>) -> Result<()> {
         self.expect(StepState::Scheduled)?;
+        // first: if there is no connection, the RIS has not heard anything
+        let link = ris.map(|ris| scu::connect_for_steps(&self.station, ris));
+        let link = link.transpose()?;
         // kept for the next attempt: the RIS may have recorded this one although its answer is lost
-        if self.date.is_empty() {
+        let again = !self.date.is_empty();
+        if !again {
             (self.date, self.time) = now();
-            self.save()?;
         }
-        if let Some(ris) = ris {
+        self.told |= link.is_some();
+        self.save()?;
+        if let Some(link) = link {
             let data = mpps::in_progress(self);
-            let link = scu::connect_for_steps(&self.station, ris)?;
             let verdict = scu::procedure_step(link, Operation::NCreate, &self.step_uid, &data)?;
             // 0111H: the RIS has it from an earlier attempt, for the UID is ours alone
-            ensure!(
-                verdict.is_success() || verdict.status == 0x0111,
-                "the RIS refused the start with status {:04X}H",
-                verdict.status
-            );
+            if !verdict.is_success() && verdict.status != 0x0111 {
+                if !again {
+                    self.date.clear();
+                    self.time.clear();
+                    self.told = false;
+                    self.save()?;
+                }
+                bail!(
+                    "the RIS refused the start with status {:04X}H",
+                    verdict.status
+                );
+            }
         }
         self.step = StepState::InProgress;
         self.save()
     }
 
-    /// Makes images.
+    /// Makes images, or waveforms.
     pub fn acquire(&mut self, count: usize) -> Result<()> {
         self.expect(StepState::InProgress)?;
         self.expect_ending(None)?;
         let result = (0..count).try_for_each(|_| -> Result<()> {
             let sop_instance = new_uid();
-            let object = synth::image(self, self.images.len() + 1, &sop_instance);
-            let sop_class = uids::SECONDARY_CAPTURE_IMAGE_STORAGE;
+            let object = modality::object(self, self.images.len() + 1, &sop_instance);
+            let sop_class = object.element(tags::SOP_CLASS_UID)?.to_str()?.into_owned();
             let path = self.dir.join(format!("{sop_instance}.dcm"));
-            write_file(object, sop_class, &sop_instance, &path)?;
+            write_file(object, &sop_class, &sop_instance, &path)?;
             self.images.push(Image {
-                sop_class: sop_class.into(),
+                sop_class,
                 sop_instance,
                 state: ImageState::Acquired,
             });
@@ -262,7 +318,9 @@ impl Exam {
         let stored = |&&i: &&usize| self.images[i].state == ImageState::Stored;
         let missing = waiting.len() - waiting.iter().filter(stored).count();
         match failure {
-            Some(error) => Err(error.context(format!("{missing} images were not stored"))),
+            Some(error) => {
+                Err(error.context(format!("not stored: {missing} of {}", waiting.len())))
+            }
             None => Ok(()),
         }
     }
@@ -282,6 +340,11 @@ impl Exam {
     fn end(&mut self, ris: Option<&Peer>, state: StepState) -> Result<()> {
         self.expect(StepState::InProgress)?;
         self.expect_ending(Some(state))?;
+        ensure!(
+            ris.is_some() || !self.told,
+            "the RIS knows of the start, so it has to hear of the end: turn MPPS on again"
+        );
+        let ris = ris.filter(|_| self.told);
         // first: if there is no connection, the RIS has not heard anything
         let link = ris.map(|ris| scu::connect_for_steps(&self.station, ris));
         let link = link.transpose()?;
@@ -313,6 +376,12 @@ impl Exam {
         self.save()
     }
 
+    /// An end that the RIS may have recorded already, so that it is the only one left to try.
+    pub fn unfinished_end(&self) -> Option<StepState> {
+        let ending = self.ending.as_ref().map(|ending| ending.step);
+        ending.filter(|_| self.step == StepState::InProgress)
+    }
+
     /// Fails if the RIS may have recorded an end other than `state`.
     fn expect_ending(&self, state: Option<StepState>) -> Result<()> {
         match &self.ending {
@@ -336,7 +405,7 @@ impl Exam {
         ensure!(!objects.is_empty(), "there are no stored images to commit");
         // saved first: the answer may come before the request returns
         let transaction = new_uid();
-        self.transaction = Some(transaction.clone());
+        self.transactions.push(transaction.clone());
         self.save()?;
         scu::request_commitment(&self.station, archive, &transaction, &objects, events)
     }
@@ -352,10 +421,15 @@ impl Exam {
         else {
             return Ok(false);
         };
-        if self.transaction.as_ref() != Some(transaction) {
+        let Some(request) = self.transactions.iter().position(|t| t == transaction) else {
             return Ok(false);
-        }
+        };
+        self.transactions.remove(request);
         for image in &mut self.images {
+            // a slow answer to an earlier request does not take back a later one
+            if image.state == ImageState::Committed {
+                continue;
+            }
             if let Some((_, reason)) = failed.iter().find(|f| f.0 == image.sop_instance) {
                 image.state = ImageState::NotCommitted(*reason);
             } else if committed.contains(&image.sop_instance) {
@@ -364,6 +438,11 @@ impl Exam {
         }
         self.save()?;
         Ok(true)
+    }
+
+    /// How many objects the archive has.
+    pub fn safe(&self) -> usize {
+        self.count(ImageState::Stored) + self.count(ImageState::Committed)
     }
 
     pub fn count(&self, state: ImageState) -> usize {

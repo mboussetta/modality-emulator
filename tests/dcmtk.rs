@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -42,7 +42,9 @@ impl Server {
         static PORT: AtomicU16 = AtomicU16::new(0);
         let port = loop {
             let port = 20000 + PORT.fetch_add(1, Ordering::Relaxed);
-            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            // Not by listening on it: a program that another test starts at that moment
+            // keeps a copy of the listener for an instant, which looks like our server.
+            if TcpStream::connect(("127.0.0.1", port)).is_err() {
                 break port;
             }
         };
@@ -272,12 +274,12 @@ fn we_query_a_dcmtk_worklist() {
         scu::worklist("CT1", &peer("RIS", server.1), &query).unwrap()
     };
     for (n, (charset, name)) in names.iter().enumerate() {
-        let found = find("CT1", "20270101-20270103", Some(&format!("ACC{n}")));
+        let found = find("CT1", "20200101-20200103", Some(&format!("ACC{n}")));
         assert_eq!(found.len(), 1, "{charset}");
         assert_eq!(text(&found[0], tags::PATIENT_NAME), *name);
         assert_eq!(text(&found[0], tags::SPECIFIC_CHARACTER_SET), *charset);
     }
-    assert_eq!(find("CT1", "20270102", None).len(), 3);
-    assert_eq!(find("CT2", "20270102", None).len(), 0);
-    assert_eq!(find("CT1", "20270103", None).len(), 0);
+    assert_eq!(find("CT1", "20200102", None).len(), 3);
+    assert_eq!(find("CT2", "20200102", None).len(), 0);
+    assert_eq!(find("CT1", "20200103", None).len(), 0);
 }

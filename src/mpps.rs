@@ -7,6 +7,7 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 
 use crate::dimse::Dataset;
+use crate::modality::{code, is_waveform};
 use crate::scu::reference;
 use crate::workflow::Exam;
 
@@ -136,20 +137,24 @@ pub(crate) fn ended(exam: &Exam, completed: bool, date: &str, time: &str) -> Dat
     } else {
         "DISCONTINUED"
     };
-    let images = exam.images.iter();
-    let images = images.map(|i| reference(&i.sop_class, &i.sop_instance));
+    let objects = |waveforms: bool| {
+        let images = exam.images.iter();
+        let images = images.filter(|i| is_waveform(&i.sop_class) == waveforms);
+        let references = images.map(|i| reference(&i.sop_class, &i.sop_instance));
+        references.collect()
+    };
     // there has to be a series even if it has no images
     let series = Dataset::from_element_iter([
         DataElement::empty(tags::RETRIEVE_AE_TITLE, VR::AE),
         text(tags::SERIES_DESCRIPTION, VR::LO, SIMULATED),
         DataElement::empty(tags::PERFORMING_PHYSICIAN_NAME, VR::PN),
         DataElement::empty(tags::OPERATORS_NAME, VR::PN),
-        sequence(tags::REFERENCED_IMAGE_SEQUENCE, images.collect()),
+        sequence(tags::REFERENCED_IMAGE_SEQUENCE, objects(false)),
         text(tags::PROTOCOL_NAME, VR::LO, SIMULATED),
         text(tags::SERIES_INSTANCE_UID, VR::UI, &exam.series_uid),
-        DataElement::empty(
+        sequence(
             tags::REFERENCED_NON_IMAGE_COMPOSITE_SOP_INSTANCE_SEQUENCE,
-            VR::SQ,
+            objects(true),
         ),
     ]);
     let mut data = Dataset::from_element_iter([
@@ -160,15 +165,7 @@ pub(crate) fn ended(exam: &Exam, completed: bool, date: &str, time: &str) -> Dat
     ]);
     if !completed {
         // from DICOM PS3.16, CID 9300
-        let reason = Dataset::from_element_iter([
-            text(tags::CODE_VALUE, VR::SH, "110513"),
-            text(tags::CODING_SCHEME_DESIGNATOR, VR::SH, "DCM"),
-            text(
-                tags::CODE_MEANING,
-                VR::LO,
-                "Discontinued for unspecified reason",
-            ),
-        ]);
+        let reason = code("110513", "DCM", "Discontinued for unspecified reason");
         data.put(sequence(
             tags::PERFORMED_PROCEDURE_STEP_DISCONTINUATION_REASON_CODE_SEQUENCE,
             vec![reason],

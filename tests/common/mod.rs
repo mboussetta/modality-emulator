@@ -1,6 +1,7 @@
 #![allow(dead_code)] // each test binary uses a part of this
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dicom_core::value::DataSetSequence;
@@ -8,7 +9,10 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 use dicom_ul::association::server::ServerAssociationOptions;
-use modality_emulator::dimse::{Connection, Dataset, decode_data, encode_data};
+use modality_emulator::config::{Config, Remote, Station};
+use modality_emulator::dimse::{
+    Connection, Dataset, Operation, command_field, decode_data, encode_data, request, response,
+};
 use modality_emulator::scp::{Event, Listener};
 use modality_emulator::scu::Peer;
 
@@ -105,6 +109,9 @@ pub fn fake_peer(
                 uids::MODALITY_PERFORMED_PROCEDURE_STEP,
                 uids::STORAGE_COMMITMENT_PUSH_MODEL,
                 uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+                uids::CT_IMAGE_STORAGE,
+                uids::TWELVE_LEAD_ECG_WAVEFORM_STORAGE,
+                uids::VERIFICATION,
             ] {
                 options = options.with_abstract_syntax(class);
             }
@@ -156,7 +163,7 @@ pub fn worklist_item(charset: &str, patient_name: &str) -> Dataset {
         text(
             tags::SCHEDULED_PROCEDURE_STEP_START_DATE,
             VR::DA,
-            "20270102",
+            "20200102",
         ),
         text(tags::SCHEDULED_PROCEDURE_STEP_START_TIME, VR::TM, "0830"),
         text(
@@ -185,4 +192,143 @@ pub fn worklist_item(charset: &str, patient_name: &str) -> Dataset {
             DataSetSequence::from(vec![step]),
         ),
     ])
+}
+
+pub fn uid_element(tag: Tag, uid: &str) -> DataElement<Dataset> {
+    DataElement::new(tag, VR::UI, PrimitiveValue::from(uid))
+}
+
+/// The report for a commitment request: all is safe, or all but the last object.
+pub fn report(asked: &Dataset, lose_last: bool) -> Reply {
+    let mut objects = asked
+        .get(tags::REFERENCED_SOP_SEQUENCE)
+        .unwrap()
+        .items()
+        .unwrap()
+        .to_vec();
+    let mut lost = objects.split_off(objects.len() - usize::from(lose_last));
+    for object in &mut lost {
+        object.put(DataElement::new(
+            tags::FAILURE_REASON,
+            VR::US,
+            PrimitiveValue::from(0x0112_u16),
+        ));
+    }
+    let transaction = text(asked, tags::TRANSACTION_UID);
+    let list =
+        |tag, items: Vec<Dataset>| DataElement::new(tag, VR::SQ, DataSetSequence::from(items));
+    let mut data = Dataset::from_element_iter([
+        uid_element(tags::TRANSACTION_UID, &transaction),
+        list(tags::REFERENCED_SOP_SEQUENCE, objects),
+    ]);
+    if lose_last {
+        data.put(list(tags::FAILED_SOP_SEQUENCE, lost));
+    }
+    let class = uids::STORAGE_COMMITMENT_PUSH_MODEL;
+    let mut command = request(
+        Operation::NEventReport,
+        9,
+        class,
+        Some(uids::STORAGE_COMMITMENT_PUSH_MODEL_INSTANCE),
+    );
+    command.put(DataElement::new(
+        tags::EVENT_TYPE_ID,
+        VR::US,
+        PrimitiveValue::from(1 + u16::from(lose_last)),
+    ));
+    (command, Some(data))
+}
+
+const SCHEDULED_STEP: Tag = tags::SCHEDULED_PROCEDURE_STEP_SEQUENCE;
+
+/// How the hospital behaves: what it answers with, and whether it loses the last object.
+pub struct Hospital {
+    pub items: Vec<Dataset>,
+    pub status: fn(u16) -> u16,
+    pub lose_last: bool,
+    /// Never says what became of a commitment request.
+    pub silent: bool,
+}
+
+impl Default for Hospital {
+    fn default() -> Self {
+        Hospital {
+            items: vec![worklist_item("ISO_IR 192", "SECRET^NAME")],
+            status: |_| 0,
+            lose_last: false,
+            silent: false,
+        }
+    }
+}
+
+/// A RIS and PACS in one. Reports the operations that it was asked for.
+pub fn hospital(hospital: Hospital) -> (u16, Receiver<u16>) {
+    let (sender, seen) = channel();
+    let hospital = Arc::new(Mutex::new(hospital));
+    let port = fake_peer(move |command, data| {
+        let hospital = hospital.lock().unwrap();
+        let field = command_field(command).unwrap();
+        if field >= 0x8000 {
+            return vec![]; // the answer to our report
+        }
+        sender.send(field).unwrap();
+        let status = (hospital.status)(field);
+        let mut replies: Vec<Reply> = Vec::new();
+        if field == Operation::CFind as u16 && status == 0 {
+            let asked = item(data.as_ref().unwrap(), SCHEDULED_STEP);
+            let matches = |i: &&Dataset| {
+                let step = item(i, SCHEDULED_STEP);
+                [
+                    tags::SCHEDULED_STATION_AE_TITLE,
+                    tags::SCHEDULED_PROCEDURE_STEP_START_DATE,
+                ]
+                .iter()
+                .all(|&tag| ["", &text(&step, tag)].contains(&text(&asked, tag).as_str()))
+            };
+            let found = |i: &Dataset| (response(command, 0xFF00).unwrap(), Some(i.clone()));
+            replies.extend(hospital.items.iter().filter(matches).map(found));
+        }
+        replies.push((response(command, status).unwrap(), None));
+        if field == Operation::NAction as u16 && status == 0 && !hospital.silent {
+            replies.push(report(&data.unwrap(), hospital.lose_last));
+        }
+        replies
+    });
+    (port, seen)
+}
+
+pub fn config(port: u16) -> Config {
+    let remote = |name: &str| Remote {
+        port,
+        ..Remote::new(name)
+    };
+    // a port that is free now
+    let socket = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    Config {
+        listen_port: socket.local_addr().unwrap().port(),
+        today_only: false,
+        stations: ["CT", "ECG"]
+            .map(|modality| Station {
+                modality: modality.into(),
+                ae_title: format!("{modality}1"),
+                ris: if modality == "CT" { "RIS" } else { "" }.into(),
+                pacs: "PACS".into(),
+            })
+            .into(),
+        peers: vec![remote("RIS"), remote("PACS")],
+    }
+}
+
+pub const FULL: [u16; 4] = [
+    Operation::NCreate as u16,
+    Operation::CStore as u16,
+    Operation::NSet as u16,
+    Operation::NAction as u16,
+];
+
+/// What was asked, without repetitions.
+pub fn operations(seen: &Receiver<u16>) -> Vec<u16> {
+    let mut found: Vec<u16> = seen.try_iter().collect();
+    found.dedup();
+    found
 }

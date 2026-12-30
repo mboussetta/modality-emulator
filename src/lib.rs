@@ -1,8 +1,11 @@
-//! DICOM networking, for the desktop application and the planned command-line program.
+//! DICOM networking, for the desktop application and the command-line program.
 
+pub mod app;
+pub mod config;
 pub mod dimse;
+pub mod modality;
 mod mpps;
 pub mod scp;
 pub mod scu;
-mod synth;
+pub mod ui;
 pub mod workflow;

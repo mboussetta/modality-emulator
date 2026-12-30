@@ -1,0 +1,733 @@
+//! The window: worklist, exams, log and settings. Everything is on one screen and saved as it is
+//! changed, for the fewest clicks.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use eframe::egui::text::CCursorRange;
+use eframe::egui::{
+    Align, Button, Checkbox, Color32, ComboBox, Context, DragValue, Grid, Id, Key, Label, Layout,
+    Modal, Panel, Popup, Response, RichText, ScrollArea, TextEdit, TextStyle, Theme, Ui,
+};
+use eframe::{Frame, egui};
+
+use crate::app::{Action, App, Entry};
+use crate::config::{Config, Remote, Station};
+use crate::modality::KINDS;
+use crate::workflow::StepState;
+
+pub const APP_NAME: &str = "DICOM Modality Emulator";
+
+pub struct Window {
+    pub app: App,
+    step_by_step: bool,
+    /// The exam that the user is busy with. Enter does its next step.
+    current: Option<u64>,
+    settings: Option<Settings>,
+}
+
+/// The settings while their screen is open.
+struct Settings {
+    draft: Config,
+    /// What they were when the screen was opened.
+    before: Config,
+    /// Why the draft is not saved, and the draft that this is about.
+    refused: Option<(Config, String)>,
+    /// The system that is being renamed, and its name until then.
+    renaming: Option<(usize, String)>,
+    /// The first field has to get the focus.
+    focus: bool,
+    /// A field or a list has the keyboard, so Escape is for that.
+    typing: bool,
+}
+
+impl Settings {
+    fn new(config: &Config) -> Self {
+        Settings {
+            draft: config.clone(),
+            before: config.clone(),
+            refused: None,
+            renaming: None,
+            focus: true,
+            typing: false,
+        }
+    }
+
+    /// Lets the stations follow the new name of a system. A name that is taken or empty is not
+    /// one: stations could no longer tell which system is theirs.
+    fn finish_renaming(&mut self) {
+        let Some((index, old)) = self.renaming.take() else {
+            return;
+        };
+        let new = self.draft.peers[index].name.trim().to_owned();
+        let taken = self.draft.peers.iter().enumerate();
+        let mut taken = taken.filter(|(i, _)| *i != index);
+        if new.is_empty() || taken.any(|(_, p)| p.name == new) {
+            self.draft.peers[index].name = old;
+            return;
+        }
+        for station in &mut self.draft.stations {
+            for name in [&mut station.ris, &mut station.pacs] {
+                if *name == old {
+                    name.clone_from(&new);
+                }
+            }
+        }
+        self.draft.peers[index].name = new;
+    }
+
+    fn save(&mut self, app: &mut App) -> bool {
+        self.finish_renaming();
+        // pasted with spaces around it
+        for peer in &mut self.draft.peers {
+            peer.host = peer.host.trim().into();
+            peer.ae_title = peer.ae_title.trim().into();
+        }
+        for station in &mut self.draft.stations {
+            station.ae_title = station.ae_title.trim().into();
+        }
+        if self.draft == app.config && !app.is_new {
+            self.refused = None;
+            return true;
+        }
+        if self.refused.as_ref().is_some_and(|(d, _)| *d == self.draft) {
+            return false;
+        }
+        let result = app.apply(self.draft.clone());
+        let refused = result.err();
+        self.refused = refused.map(|error| (self.draft.clone(), format!("{error:#}")));
+        self.refused.is_none()
+    }
+}
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+        self.show(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.close();
+    }
+}
+
+impl Window {
+    pub fn open(ctx: &Context, dir: std::path::PathBuf) -> Result<Self> {
+        // pure red is hard to read on a dark background
+        ctx.style_mut_of(Theme::Dark, |style| {
+            style.visuals.error_fg_color = Color32::from_rgb(255, 120, 120);
+        });
+        let ctx = ctx.clone();
+        let app = App::open(dir, Arc::new(move || ctx.request_repaint()))?;
+        Ok(Window {
+            settings: app.is_new.then(|| Settings::new(&app.config)),
+            app,
+            step_by_step: false,
+            current: None,
+        })
+    }
+
+    /// Keeps what was typed last.
+    pub fn close(&mut self) {
+        if let Some(settings) = &mut self.settings
+            && settings.draft != self.app.config
+        {
+            settings.save(&mut self.app);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        self.app.update();
+        let leave = self.toolbar(ui);
+        Panel::bottom("log")
+            .resizable(true)
+            .default_size(110.0)
+            .show(ui, |ui| self.log(ui));
+        if self.settings.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| self.settings(ui));
+        } else {
+            Panel::top("worklist")
+                .resizable(true)
+                .default_size(ui.available_height() / 2.0)
+                .show(ui, |ui| self.worklist(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.exams(ui));
+        }
+        self.question(ui.ctx());
+        if leave {
+            match &mut self.settings {
+                // the screen stays while something is wrong with it
+                Some(settings) => {
+                    settings.refused = None; // it may be a full disk that is not full any more
+                    if settings.save(&mut self.app) {
+                        self.settings = None;
+                    }
+                }
+                None => self.settings = Some(Settings::new(&self.app.config)),
+            }
+        }
+    }
+
+    /// Returns whether to go to the other screen.
+    fn toolbar(&mut self, ui: &mut Ui) -> bool {
+        let mut leave = false;
+        let mut refresh = false;
+        Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if self.settings.is_some() {
+                    ui.heading("Settings");
+                } else {
+                    ui.heading("Worklist");
+                    refresh = ui.button("Refresh").on_hover_text("F5").clicked()
+                        || !self.app.is_asking() && ui.input(|i| i.key_pressed(Key::F5));
+                    let mut config = self.app.config.clone();
+                    if ui.checkbox(&mut config.today_only, "Today only").changed() {
+                        self.change(config);
+                    }
+                    ui.checkbox(&mut self.step_by_step, "Step by step")
+                        .on_hover_text("Start exams only, and do each of their steps yourself");
+                    if self.app.is_asking() {
+                        ui.spinner();
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    leave = if let Some(settings) = &self.settings {
+                        ui.button("Back to the worklist").clicked()
+                            || !settings.typing && ui.input(|i| i.key_pressed(Key::Escape))
+                    } else {
+                        ui.button("Settings").clicked()
+                    };
+                });
+            });
+            if self.settings.is_none() {
+                self.unscheduled(ui);
+            }
+            let refused = self.settings.as_ref().and_then(|s| s.refused.as_ref());
+            if let Some((_, reason)) = refused {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Not saved: {reason}"));
+            }
+            for problem in self.app.problems() {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
+            ui.add_space(2.0);
+        });
+        if refresh {
+            self.app.refresh();
+        }
+        leave
+    }
+
+    /// For a change outside of the settings screen.
+    fn change(&mut self, config: Config) {
+        if let Err(error) = self.app.apply(config) {
+            // shown there, with the means to correct it
+            let mut settings = Settings::new(&self.app.config);
+            settings.refused = Some((self.app.config.clone(), format!("{error:#}")));
+            self.settings = Some(settings);
+        }
+    }
+
+    /// One button for each station.
+    fn unscheduled(&mut self, ui: &mut Ui) {
+        let mut run = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Unscheduled exam:");
+            for (i, station) in self.app.config.stations.iter().enumerate() {
+                let text = format!("{} on {}", station.modality, station.ae_title);
+                let hover = "An exam that nobody has ordered, with a made-up patient";
+                if ui.button(text).on_hover_text(hover).clicked() {
+                    run = Some(i);
+                }
+            }
+        });
+        if let Some(station) = run {
+            self.app.run_unscheduled(station, self.step_by_step);
+            self.follow_latest();
+        }
+    }
+
+    fn follow_latest(&mut self) {
+        self.current = self.app.exams.first().map(|e| e.id);
+    }
+
+    fn worklist(&mut self, ui: &mut Ui) {
+        ui.take_available_height(); // so that the panel keeps its size
+        if self.app.worklist.is_empty() {
+            self.empty_worklist(ui);
+            return;
+        }
+        let mut run = None;
+        let text = if self.step_by_step {
+            "Start exam"
+        } else {
+            "Run exam"
+        };
+        let heads = [
+            "",
+            "Scheduled",
+            "Station",
+            "Kind",
+            "Patient",
+            "Patient ID",
+            "Accession",
+            "Exam",
+        ];
+        table(ui, "orders", &heads, self.app.worklist.len(), |ui, i| {
+            let order = &self.app.worklist[i];
+            // by its key: a click or key is for this exam, not for the one that takes its place
+            let button = ui.push_id((&order.station, &order.key), |ui| ui.button(text));
+            if button.inner.clicked() {
+                run = Some(i);
+            }
+            for value in [
+                &order.time,
+                &order.station,
+                &order.modality,
+                &order.patient,
+                &order.patient_id,
+                &order.accession,
+                &order.description,
+            ] {
+                ui.add(Label::new(value).extend());
+            }
+        });
+        if let Some(index) = run {
+            self.app.run_order(index, self.step_by_step);
+            self.follow_latest();
+        }
+    }
+
+    fn empty_worklist(&mut self, ui: &mut Ui) {
+        let config = &self.app.config;
+        let asked = config.stations.iter().filter(|s| !s.ris.is_empty());
+        let titles: Vec<&str> = asked.map(|s| s.ae_title.as_str()).collect();
+        if titles.is_empty() {
+            ui.label("No station has a RIS to ask for its worklist. Choose one in the settings.");
+        } else if self.app.is_asking() {
+            ui.label("Asking for the worklist…");
+        } else if self.app.unanswered.is_empty() {
+            let when = if config.today_only { " today" } else { "" };
+            ui.label(format!(
+                "Nothing is scheduled{when} for {}.",
+                titles.join(", ")
+            ));
+            if config.today_only && ui.button("Show all dates").clicked() {
+                let mut config = config.clone();
+                config.today_only = false;
+                self.change(config);
+            }
+        }
+    }
+
+    fn exams(&mut self, ui: &mut Ui) {
+        ui.heading("Exams");
+        if self.app.exams.is_empty() {
+            ui.label("The exams that you run appear here.");
+            return;
+        }
+        let mut perform = None;
+        let heads = [
+            "Started",
+            "Station",
+            "Kind",
+            "Patient",
+            "Exam",
+            "State",
+            "Stored",
+            "Committed",
+            "",
+        ];
+        // a question has the keyboard for itself
+        let current = self.current.filter(|_| self.app.question().is_none());
+        table(ui, "exams", &heads, self.app.exams.len(), |ui, i| {
+            let entry = &self.app.exams[i];
+            let count = |asked: bool, count: usize| {
+                if asked {
+                    format!("{count} of {}", entry.total)
+                } else {
+                    "-".into()
+                }
+            };
+            for value in [
+                &*entry.started,
+                &entry.station,
+                &entry.modality,
+                &entry.patient,
+                &entry.description,
+                state(entry),
+                &count(entry.archive, entry.stored),
+                &count(entry.commitment, entry.committed),
+            ] {
+                ui.add(Label::new(value).extend());
+            }
+            ui.push_id(entry.id, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(action) = actions(ui, entry, current == Some(entry.id)) {
+                        perform = Some((entry.id, action));
+                    }
+                });
+            });
+        });
+        if let Some((id, action)) = perform {
+            self.current = Some(id);
+            self.app.perform(id, action);
+        }
+    }
+
+    fn log(&self, ui: &mut Ui) {
+        let height = ui.text_style_height(&TextStyle::Body);
+        let log = &self.app.log;
+        ScrollArea::both()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show_rows(ui, height, log.len(), |ui, rows| {
+                for line in log.range(rows) {
+                    let mut text = RichText::new(format!("{}  {}", line.time, line.text));
+                    if line.failed {
+                        text = text.color(ui.visuals().error_fg_color);
+                    }
+                    ui.add(Label::new(text).extend());
+                }
+            });
+    }
+
+    /// Asks before an exam goes to a system that may be a real one.
+    fn question(&mut self, ctx: &Context) {
+        let Some((names, about)) = self.app.question() else {
+            return;
+        };
+        let mut answer = None;
+        let modal = Modal::new(Id::unique("question")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let names = names.join(" and ");
+            ui.heading(format!("Send a simulated exam to {names}?"));
+            ui.strong(about);
+            ui.label(format!(
+                "{names}: not marked as a test system in the settings. The exam would be kept \
+                 there among those of real patients."
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Send").clicked() {
+                    answer = Some(true);
+                }
+                let cancel = ui.button("Cancel");
+                if ui.memory(|m| m.focused().is_none()) {
+                    cancel.request_focus(); // Enter pressed once too often sends nothing
+                }
+                if cancel.clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            answer = Some(false);
+        }
+        if let Some(answer) = answer {
+            let before = self.app.exams.len();
+            self.app.answer(answer);
+            if self.app.exams.len() > before {
+                self.follow_latest();
+            }
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+            systems(ui, settings, &mut self.app);
+            ui.add_space(12.0);
+            stations(ui, &mut settings.draft);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let label = ui.label("Port of this computer for commitment results:");
+                ui.add(DragValue::new(&mut settings.draft.listen_port))
+                    .labelled_by(label.id);
+            });
+            ui.label(format!(
+                "Exams, objects received and settings are in {}",
+                self.app.dir().display()
+            ));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let changed = settings.draft != settings.before;
+                if ui
+                    .add_enabled(changed, Button::new("Undo changes"))
+                    .clicked()
+                {
+                    settings.draft = settings.before.clone();
+                    settings.renaming = None;
+                }
+                ui.weak("Changes are saved as you make them.");
+            });
+        });
+        let ctx = ui.ctx();
+        settings.typing = ctx.text_edit_focused() || Popup::is_any_open(ctx);
+        let changed = settings.draft != self.app.config || settings.refused.is_some();
+        // not while a number is dragged either: every save asks the RIS for the worklist
+        if changed && !ctx.text_edit_focused() && !ctx.egui_is_using_pointer() {
+            settings.save(&mut self.app);
+        }
+    }
+}
+
+/// A table that draws only the rows in view: a worklist can have thousands.
+fn table(
+    ui: &mut Ui,
+    name: &str,
+    heads: &[&str],
+    count: usize,
+    mut row: impl FnMut(&mut Ui, usize),
+) {
+    let padding = 2.0 * ui.spacing().button_padding.y;
+    let button = ui.text_style_height(&TextStyle::Button) + padding;
+    let height = button.max(ui.spacing().interact_size.y);
+    let area = ScrollArea::both().id_salt(name).auto_shrink(false);
+    area.show_rows(ui, height, count + 1, |ui, rows| {
+        Grid::new(name)
+            .striped(true)
+            .min_row_height(height)
+            .start_row(rows.start)
+            .show(ui, |ui| {
+                for i in rows {
+                    if i == 0 {
+                        for head in heads {
+                            ui.strong(*head);
+                        }
+                    } else {
+                        row(ui, i - 1);
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn state(entry: &Entry) -> &'static str {
+    match (entry.doing, entry.step) {
+        (Some(doing), _) => doing,
+        (_, StepState::Completed) if entry.archive && entry.stored < entry.total => {
+            "Completed, not stored"
+        }
+        (_, StepState::Scheduled) => "Not started",
+        (_, StepState::InProgress) => "In progress",
+        (_, StepState::Completed) if entry.waiting => "Completed, waiting for the PACS",
+        (_, StepState::Completed) => "Completed",
+        (_, StepState::Discontinued) => "Discontinued",
+    }
+}
+
+/// The next step of an exam first, and why the last one failed.
+fn actions(ui: &mut Ui, entry: &Entry, follow: bool) -> Option<Action> {
+    if entry.doing.is_some() {
+        ui.spinner();
+    }
+    let mut chosen = None;
+    for (i, action) in entry.offers().into_iter().enumerate() {
+        let text = match action {
+            Action::Start => "Start",
+            Action::Acquire if entry.total > 0 => "Acquire more",
+            Action::Acquire => "Acquire",
+            Action::Store => "Store",
+            Action::Complete => "Complete",
+            Action::Discontinue => "Discontinue",
+            Action::Commit => "Ask for commitment",
+            Action::Finish => "Finish",
+        };
+        let button = if action == Action::Discontinue {
+            ui.add_space(16.0); // it cannot be undone
+            ui.button(text)
+        } else {
+            // asking for commitment again is for when no answer comes
+            let next = i == 0 && !(action == Action::Commit && entry.waiting);
+            let button = ui.add(Button::new(text).selected(next));
+            if next && follow && ui.memory(|m| m.focused().is_none()) {
+                button.request_focus();
+            }
+            button
+        };
+        if button.clicked() {
+            chosen = Some(action);
+        }
+    }
+    if let Some(error) = &entry.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    chosen
+}
+
+fn heads<const N: usize>(ui: &mut Ui, heads: [&str; N]) -> [Id; N] {
+    let ids = heads.map(|head| ui.strong(head).id);
+    ui.end_row();
+    ids
+}
+
+fn field(ui: &mut Ui, value: &mut String, width: f32, label: Id) -> Response {
+    let height = ui.spacing().interact_size.y;
+    // a grid ignores the desired width
+    let response = ui.add_sized([width, height], TextEdit::singleline(value));
+    if response.gained_focus() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        select_all(ui, response.id, value); // reached with the keyboard
+    }
+    response.labelled_by(label)
+}
+
+/// Typing then replaces what the field has.
+fn select_all(ui: &Ui, field: Id, value: &str) {
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), field) {
+        let all = CCursorRange::select_all_str(value);
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), field);
+    }
+}
+
+fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
+    ui.heading("Systems");
+    let mut remove = None;
+    Grid::new("systems").show(ui, |ui| {
+        let heads = heads(
+            ui,
+            [
+                "Name",
+                "Host",
+                "Port",
+                "AE title",
+                "MPPS (RIS)",
+                "Commitment (PACS)",
+                "Test system",
+                "",
+            ],
+        );
+        for i in 0..settings.draft.peers.len() {
+            let peer = &mut settings.draft.peers[i];
+            let name = peer.name.clone();
+            let response = field(ui, &mut peer.name, 110.0, heads[0]);
+            let host = field(ui, &mut peer.host, 160.0, heads[1]);
+            if i == 0 && settings.focus {
+                settings.focus = false;
+                host.request_focus();
+                select_all(ui, host.id, &peer.host);
+            }
+            ui.add(DragValue::new(&mut peer.port)).labelled_by(heads[2]);
+            field(ui, &mut peer.ae_title, 130.0, heads[3]);
+            for (value, head) in [
+                (&mut peer.mpps, heads[4]),
+                (&mut peer.commitment, heads[5]),
+                (&mut peer.test_system, heads[6]),
+            ] {
+                ui.add(Checkbox::without_text(value)).labelled_by(head);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Test").clicked() {
+                    app.echo(peer);
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                match app.tried(peer) {
+                    None => {}
+                    Some(None) => {
+                        ui.spinner();
+                    }
+                    Some(Some(Ok(()))) => {
+                        ui.label("It answers.");
+                    }
+                    Some(Some(Err(error))) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+            });
+            ui.end_row();
+            if response.gained_focus() {
+                settings.finish_renaming(); // of the row that had the focus until now
+                settings.renaming = Some((i, name));
+            }
+            if response.lost_focus() && settings.renaming.as_ref().is_some_and(|r| r.0 == i) {
+                settings.finish_renaming();
+            }
+        }
+    });
+    if let Some(index) = remove {
+        settings.finish_renaming();
+        let gone = settings.draft.peers.remove(index).name;
+        for station in &mut settings.draft.stations {
+            for name in [&mut station.ris, &mut station.pacs] {
+                if *name == gone {
+                    name.clear();
+                }
+            }
+        }
+    }
+    if ui.button("Add a system").clicked() {
+        settings.finish_renaming();
+        let taken = |name: &str| settings.draft.peer(name).is_some();
+        let name = free_name("SYSTEM", taken);
+        settings.draft.peers.push(Remote::new(&name));
+    }
+}
+
+fn stations(ui: &mut Ui, draft: &mut Config) {
+    ui.heading("Stations");
+    let mut remove = None;
+    let names: Vec<String> = draft.peers.iter().map(|p| p.name.clone()).collect();
+    Grid::new("stations").show(ui, |ui| {
+        let heads = heads(ui, ["Kind", "AE title", "RIS", "PACS", ""]);
+        for (i, station) in draft.stations.iter_mut().enumerate() {
+            let kinds = KINDS.map(|kind| kind.code.to_owned());
+            choice(ui, ("kind", i), &mut station.modality, &kinds, heads[0]);
+            field(ui, &mut station.ae_title, 130.0, heads[1]);
+            let mut systems = names.clone();
+            systems.push(String::new());
+            choice(ui, ("ris", i), &mut station.ris, &systems, heads[2]);
+            choice(ui, ("pacs", i), &mut station.pacs, &systems, heads[3]);
+            if ui.button("Remove").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(index) = remove {
+        draft.stations.remove(index);
+    }
+    ui.horizontal(|ui| {
+        ui.label("Add a station:");
+        for kind in &KINDS {
+            if ui.button(kind.code).clicked() {
+                let taken = |title: &str| draft.stations.iter().any(|s| s.ae_title == title);
+                let ae_title = free_name(&format!("SIM_{}", kind.code), taken);
+                // most hospitals have one of each
+                let last = draft.stations.last();
+                let first = || names.first().cloned().unwrap_or_default();
+                draft.stations.push(Station {
+                    modality: kind.code.into(),
+                    ae_title,
+                    ris: last.map_or_else(first, |s| s.ris.clone()),
+                    pacs: last.map_or_else(first, |s| s.pacs.clone()),
+                });
+            }
+        }
+    });
+}
+
+fn choice(ui: &mut Ui, id: (&str, usize), value: &mut String, options: &[String], label: Id) {
+    let shown = |option: &str| if option.is_empty() { "None" } else { option }.to_owned();
+    ComboBox::from_id_salt(id)
+        .selected_text(shown(value))
+        .show_ui(ui, |ui| {
+            for option in options {
+                ui.selectable_value(value, option.clone(), shown(option));
+            }
+        })
+        .response
+        .labelled_by(label);
+}
+
+/// The name itself, or followed by the first number that makes it free.
+fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let numbered = (2..).map(|n| format!("{name}{n}"));
+    let mut names = std::iter::once(name.to_owned()).chain(numbered);
+    names
+        .find(|name| !taken(name))
+        .expect("there is no last number")
+}
