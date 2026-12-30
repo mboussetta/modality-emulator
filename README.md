@@ -9,10 +9,10 @@ images to a production system.
 
 ## Status
 
-Phases 0 to 3 are complete; phase 4 is next. The application and the command-line program run full
-exams (worklist, MPPS, storage, storage commitment) for CT, DX, US and echo, ECG, XA and
-hemodynamics. They are tested against DCMTK and dcm4chee, and the objects pass `dciodvfy`. Other
-modalities get plain secondary captures for now. The screens have been checked on Linux only.
+Phases 0 to 4 are complete; phase 5 is next. The application and the command-line program run full
+exams (worklist, MPPS, storage, storage commitment) for 22 kinds of equipment. They are tested
+against DCMTK and dcm4chee, and the objects pass `dciodvfy`, with one exception for OPT that
+`tests/dciodvfy.sh` explains. The screens have been checked on Linux only.
 
 | Phase | Scope | Done |
 |---|---|---|
@@ -20,10 +20,54 @@ modalities get plain secondary captures for now. The screens have been checked o
 | 1 | DICOM messaging | 5 of 5 |
 | 2 | Exam workflow | 7 of 7 |
 | 3 | User interface, first modalities | 12 of 12 |
-| 4 | All modalities | 0 of 15 |
+| 4 | All modalities | 15 of 15 |
 | 5 | Further services | 0 of 4 |
 | 6 | Security and compression | 0 of 3 |
 | 7 | Release | 0 of 4 |
+
+## What it emulates
+
+| Kind | Usual exam |
+|---|---|
+| CT | 20 slices, dose report |
+| MR | 20 slices |
+| CR | 1 image |
+| DX | 1 image, dose report |
+| MG | 4 views, dose report |
+| IO, PX (dental) | 1 image |
+| RF | 1 cine, dose report |
+| XA | 1 cine, dose report |
+| US and echo | a still and a cine, echo report |
+| IVUS | 1 pullback |
+| ECG | 12 leads, a PDF |
+| EPS, HD | 1 set of waveforms |
+| NM | 1 whole body scan |
+| PT | 20 slices |
+| ES, XC (endoscopy, photography) | 1 colour image |
+| OP | both eyes |
+| OPT | both eyes, a PDF |
+| OT (secondary capture) | 1 image |
+| DOC | 1 PDF |
+
+Dose and echo reports are DICOM structured reports. Reports and PDFs have a series of their own. The
+numbers in them are made up: they fit the images, but no patient.
+
+### Your own files instead
+
+A station can send your DICOM files in place of made-up images: a file, or a folder with all that is in
+it. They get the patient, the study and the dates of the exam and new UIDs; series stay apart, and
+references between the files still work. Names, texts, private elements, overlays and the like are
+removed or replaced, and "SIMULATED" is burned into the pixels.
+
+**Look at the images first.** The program cannot see what is in the pixels:
+
+- Text in an image stays, unless the file says that it is there. Such files are refused, and so are
+  documents, voice recordings and raw data. One refused file stops the exam before it starts.
+- A face can be recognised in CT and MR images of a head.
+- Compressed pixels are sent as they are. They do not get the "SIMULATED" mark, only their tags do; the
+  program says how many there are. ICC colour profiles are kept too.
+
+Use images of phantoms or volunteers, or files that were made anonymous before.
 
 ## Build and run
 
@@ -46,6 +90,7 @@ job artifacts. The dcm4chee and dciodvfy checks are not part of CI: run them by 
 **First launch:** the settings open with the cursor on the host of your RIS. Fill in the systems (AE
 title, host, port), check each with **Test**, and go back to the worklist. There is one station of
 every kind; give them the AE titles that your RIS and PACS know. Changes are saved as you make them.
+Settings from an earlier version keep their stations: add each new kind with one click.
 
 | To | Clicks |
 |---|---|
@@ -55,14 +100,17 @@ every kind; give them the AE titles that your RIS and PACS know. Changes are sav
 | Discontinue an exam | 1: **Discontinue** |
 | Try again after a failure | 1: **Finish**, or the same step again when going step by step |
 | Ask for the worklist again | 1, or F5 |
+| Turn the reports of a station off | 2: **Settings**, its **Report** box |
+| Send your own files from a station | 2: **Settings**, its last field; then paste the path |
 
 - The worklist has the exams of today for all stations. Untick **Today only** for the other days.
 - **An exam of the worklist goes to the patient of that order.** The images say "SIMULATED", but
-  they are in that patient's file. ECG and hemodynamics say it in an annotation and in their tags,
-  which not every viewer shows. Untick **Test system** in the settings for any system that has real
+  they are in that patient's file. ECG, EPS and hemodynamics say it in an annotation and in their
+  tags, which not every viewer shows. Untick **Test system** in the settings for any system that has real
   patients: the application then asks before it sends an exam there.
 - For commitment results, the PACS must know the station's AE title, this computer's address and the
   port in the settings (11113), unless it answers on the same association.
+- A station that sends your own files has "(files)" next to its kind.
 - The log has states and UIDs, never a patient's name or ID.
 
 Settings, exams and received objects are in `~/.local/share/modality-emulator` on Linux and
@@ -83,15 +131,18 @@ modality-emulator-cli exam --station CT1 --worklist RIS@192.0.2.10:11112 --mpps 
 patient is, changes the state of that order and adds simulated images to that patient. Choose the
 exam with `--accession`, `--modality` or `--date`.
 
-It starts the exam, makes the images, sends them, completes the exam and waits for the archive to
+It starts the exam, makes the images and the report, sends them, completes the exam and waits for the archive to
 commit to keeping them. If the images cannot be stored, the exam is still completed, so that the
 order does not stay in progress, but the exit code is 1.
 
 - A peer is written `AE@host:port`. Steps without a peer are left out.
 - `--station` is the emulator's AE title (default `MODALITY`). Only the exams scheduled for it are
   taken, unless you add `--any-station`.
-- `--images` sets how many objects to make. By default it is what the modality usually makes: 20
-  slices for CT, a still and a cine for US, one object for the others.
+- `--images` sets how many images to make. By default it is what the [usual exam](#what-it-emulates)
+  has.
+- `--no-reports` leaves out the dose report, echo report or PDF. Otherwise it comes on top of the
+  images: `--images 3` for CT makes 4 objects.
+- `--template` sends [your own files](#your-own-files-instead) in place of images.
 - `--discontinue` stops the exam instead of completing it.
 - For `--commit`, the archive must know the station's AE title, address and `--listen` port, unless it
   answers on the same association.
@@ -159,21 +210,21 @@ A box is ticked only once the task has been verified, not when its code is writt
 
 ### Phase 4: All modalities
 
-- [ ] Several series in one exam, for dose reports and PDFs next to images
-- [ ] MR
-- [ ] CR
-- [ ] MG
-- [ ] Dental: IO and PX
-- [ ] RF
-- [ ] Electrophysiology (EPS)
-- [ ] NM and PT
-- [ ] Endoscopy and photography: ES and XC
-- [ ] Ophthalmology: OP and OPT
-- [ ] IVUS
-- [ ] Secondary capture and encapsulated PDF
-- [ ] Structured reports: radiation dose and echo
-- [ ] Template replay: send any DICOM file with its patient data and UIDs replaced
-- [ ] Every generated object passes `dciodvfy` without errors
+- [x] Several series in one exam, for dose reports and PDFs next to images
+- [x] MR
+- [x] CR
+- [x] MG
+- [x] Dental: IO and PX
+- [x] RF
+- [x] Electrophysiology (EPS)
+- [x] NM and PT
+- [x] Endoscopy and photography: ES and XC
+- [x] Ophthalmology: OP and OPT
+- [x] IVUS
+- [x] Secondary capture and encapsulated PDF
+- [x] Structured reports: radiation dose and echo
+- [x] Template replay: send any DICOM file with its patient data and UIDs replaced
+- [x] Every generated object passes `dciodvfy` without errors
 
 ### Phase 5: Further services
 

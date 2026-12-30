@@ -12,7 +12,7 @@ use dicom_dictionary_std::tags;
 use modality_emulator::dimse::Dataset;
 use modality_emulator::scp::Listener;
 use modality_emulator::scu::{self, Peer, Query};
-use modality_emulator::workflow::{Exam, ImageState};
+use modality_emulator::workflow::{Exam, ImageState, check_templates};
 
 const USAGE: &str = "\
 Emulates DICOM imaging equipment, for testing a RIS or PACS. Use it with test systems only.
@@ -21,21 +21,26 @@ Emulates DICOM imaging equipment, for testing a RIS or PACS. Use it with test sy
   modality-emulator-cli worklist PEER [--station AE] [filters]
   modality-emulator-cli store PEER FILE... [--station AE]
   modality-emulator-cli exam --worklist PEER [--mpps PEER] [--store PEER] [--commit PEER]
-                             [--station AE] [filters] [--images N] [--discontinue]
+                             [--station AE] [filters] [--discontinue]
+                             [--images N | --template PATH] [--no-reports]
                              [--listen PORT] [--timeout SECONDS] [--dir DIR]
 
 A PEER is written AE@host:port, such as PACS@192.0.2.10:11112.
 
-exam runs the first exam of the worklist that matches, with synthetic images or waveforms of its
-modality (CT, DX, US, ECG, XA, HD; plain images for others): it changes that order and adds
-images to that patient. Steps without a peer are left out. store sends files as
-they are.
+exam runs the first exam of the worklist that matches, with synthetic objects of its modality (CT,
+MR, CR, DX, MG, IO, PX, RF, XA, US, IVUS, ECG, EPS, HD, NM, PT, ES, XC, OP, OPT, DOC; plain images
+for others): it changes that order and adds objects to that patient. Steps without a peer are left
+out. store sends files as they are.
   --station AE       AE title to use; the worklist is asked for its exams (default MODALITY)
   --any-station      ask the worklist for the exams of every station
   --modality CT      only this modality
   --date DATE        YYYYMMDD, or a range YYYYMMDD-YYYYMMDD (default: any)
   --accession N      only this accession number
-  --images N         number of images to make (default: 20 for CT, 2 for US, otherwise 1)
+  --images N         number of images to make (default: 20 for CT, MR and PT, 4 for MG, 2 for US, OP
+                     and OPT, otherwise 1)
+  --no-reports       no dose report, echo report or PDF after the images
+  --template PATH    send this DICOM file, or all those in this folder, in place of images: with the
+                     patient of the exam and new UIDs. Text that is part of the pixels stays
   --discontinue      stop the exam after the images instead of completing it
   --listen PORT      where the archive can deliver the storage commitment result
   --timeout SECONDS  how long to wait for that result (default 60)
@@ -49,7 +54,7 @@ struct Args {
     options: Vec<(String, String)>,
 }
 
-const FLAGS: [&str; 2] = ["--any-station", "--discontinue"];
+const FLAGS: [&str; 3] = ["--any-station", "--discontinue", "--no-reports"];
 
 impl Args {
     fn parse(mut args: impl Iterator<Item = String>, known: &[&str]) -> Result<Self> {
@@ -138,6 +143,8 @@ struct ExamPlan {
     store: Option<Peer>,
     commit: Option<Peer>,
     images: Option<u16>,
+    reports: bool,
+    template: Option<PathBuf>,
     discontinue: bool,
     listen: Option<u16>,
     timeout: Duration,
@@ -164,6 +171,8 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 "--store",
                 "--commit",
                 "--images",
+                "--no-reports",
+                "--template",
                 "--discontinue",
                 "--listen",
                 "--timeout",
@@ -193,6 +202,8 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 .option("--images")
                 .map(|_| args.number("--images", 0))
                 .transpose()?,
+            reports: args.option("--no-reports").is_none(),
+            template: args.option("--template").map(PathBuf::from),
             discontinue: args.option("--discontinue").is_some(),
             listen: args
                 .option("--listen")
@@ -205,6 +216,13 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             plan.images != Some(0) || plan.discontinue,
             "an exam without images cannot be completed"
         );
+        ensure!(
+            plan.images.is_none() || plan.template.is_none(),
+            "--images and --template cannot be used together"
+        );
+        if let Some(path) = &plan.template {
+            ensure!(path.exists(), "there is no {}", path.display());
+        }
         ensure!(
             plan.commit.is_none() || plan.store.is_some(),
             "--commit needs --store"
@@ -332,6 +350,9 @@ fn exam(plan: &ExamPlan) -> Result<()> {
             )
         })
         .transpose()?;
+    if let Some(path) = &plan.template {
+        check_templates(path)?;
+    }
     let items = scu::worklist(&plan.station, &plan.worklist, &plan.query)?;
     println!("worklist: {} matching", items.len());
     let item = items
@@ -343,10 +364,29 @@ fn exam(plan: &ExamPlan) -> Result<()> {
     println!("study: {}", exam.study_uid);
 
     let ris = plan.mpps.as_ref();
-    let count = plan.images.map_or(exam.usual_count(), usize::from);
     exam.start(ris).context("could not start the exam")?;
     println!("exam: started");
-    exam.acquire(count)?;
+    let made = match plan.images {
+        Some(count) => exam.acquire(count.into()).and_then(|()| {
+            if plan.reports {
+                exam.report()?;
+            }
+            Ok(())
+        }),
+        None => exam.acquire_usual(plan.reports, plan.template.as_deref()),
+    };
+    if let Err(error) = made {
+        // nothing goes on with this exam, and the RIS has to hear of its end
+        match exam.discontinue(ris) {
+            Ok(()) => println!("exam: discontinued"),
+            Err(error) => eprintln!("could not discontinue the exam: {error:#}"),
+        }
+        return Err(error);
+    }
+    if exam.unmarked() > 0 {
+        println!("without SIMULATED in the pixels: {}", exam.unmarked());
+    }
+    let count = exam.images.len();
     // the RIS has to hear of the end of the exam even if the images cannot be stored
     let mut stored = true;
     if let Some(archive) = &plan.store {
@@ -449,6 +489,9 @@ mod tests {
             "exam --worklist A@h:1 --images 0",
             "exam --worklist A@h:1 --images 1 --images 2",
             "exam --worklist A@h:1 --commit A@h:1",
+            "exam --worklist A@h:1 --images 1 --template .",
+            "exam --worklist A@h:1 --template /not/there",
+            "worklist A@h:1 --no-reports",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -466,11 +509,17 @@ mod tests {
         );
         assert_eq!(plan.query.station.as_deref(), Some("CT1"));
         assert!(plan.mpps.is_none() && !plan.discontinue);
+        assert!(plan.reports && plan.template.is_none());
         let Ok(Command::Exam(plan)) =
             parse("exam --worklist R@h:1 --any-station --discontinue --images 0")
         else {
             panic!()
         };
         assert!(plan.query.station.is_none() && plan.discontinue);
+        let Ok(Command::Exam(plan)) = parse("exam --worklist R@h:1 --no-reports --template .")
+        else {
+            panic!()
+        };
+        assert!(!plan.reports && plan.template == Some(".".into()));
     }
 }

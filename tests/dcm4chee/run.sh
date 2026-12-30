@@ -88,7 +88,7 @@ while IFS='|' read -r charset name; do
     n=$((n + 1))
     echo "--- completed exam, $charset"
     schedule $n "$charset" "$name"
-    exam $n --images 3 --commit "DCM4CHEE@$dicom" --listen $port
+    exam $n --images 3 --no-reports --commit "DCM4CHEE@$dicom" --listen $port
     same "every image is committed" "committed: 3 of 3" "$(tail -1 "$work/$n.log")"
     images=$(found 'DCM4CHEE/rs/instances?includefield=all')
     same "the archive has every image" 3 "$(jq length <<<"$images")"
@@ -101,16 +101,29 @@ ISO_IR 127|بوستة^منير
 NAMES
 same "the number of completed exams" 3 $n
 
-for modality in CT DX US ECG XA HD; do
+# each kind, and how many objects its exam has, with the report or PDF
+for usual in CT:21 MR:20 CR:1 DX:2 MG:5 IO:1 PX:1 RF:2 XA:2 US:3 IVUS:1 ECG:2 EPS:1 HD:1 NM:1 PT:20 \
+    ES:1 XC:1 OP:2 OPT:3 OT:1 DOC:1; do
+    modality=${usual%:*} made=${usual#*:}
     echo "--- usual exam, $modality"
     schedule $modality "ISO_IR 192" "SIMULATED^$modality" $modality
     exam $modality --commit "DCM4CHEE@$dicom" --listen $port
-    made=$(sed -n 's/^stored: .* of //p' "$work/$modality.log")
     same "every object is committed" "committed: $made of $made" "$(tail -1 "$work/$modality.log")"
-    same "the archive has every object, as $modality" "$made $modality" \
-        "$(found 'DCM4CHEE/rs/instances?includefield=all' | jq -r '"\(length) \(.[0]["00080060"].Value[0])"')"
+    # the images, and next to them a report or a PDF
+    same "the archive has every object, as $modality" "$made true" "$(found 'DCM4CHEE/rs/instances?includefield=all' |
+        jq -r --arg modality $modality '"\(length) \(any(.["00080060"].Value[0] == $modality))"')"
     ended COMPLETED
 done
+
+echo "--- the images of the first exam, for another patient"
+mkdir "$work/templates"
+cp "$(sed -n 's/^exam: \/\(.*\)/\1/p' "$work/1.log")"/2.25.*.dcm "$work/templates"
+schedule t "ISO_IR 192" "SIMULATED^TEMPLATE"
+exam t --template "/$work/templates" --commit "DCM4CHEE@$dicom" --listen $port
+same "every object is committed" "committed: 3 of 3" "$(tail -1 "$work/t.log")"
+same "the archive has them under the new name" '3 ["SIMULATED^TEMPLATE"]' \
+    "$(found 'DCM4CHEE/rs/instances?includefield=all' | jq -r '"\(length) \([.[]["00100010"].Value[0].Alphabetic] | unique)"')"
+ended COMPLETED
 
 echo "--- discontinued exam"
 schedule d "ISO_IR 192" "SIMULATED^STOPPED"

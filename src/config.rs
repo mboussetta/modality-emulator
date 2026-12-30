@@ -32,6 +32,16 @@ pub struct Station {
     pub ris: String,
     /// Name of the peer that gets its objects, or empty.
     pub pacs: String,
+    /// Make a report after the images, if this kind of device does.
+    #[serde(default = "yes")]
+    pub reports: bool,
+    /// A DICOM file, or a folder of them, to send in place of what it would make. Or empty.
+    #[serde(default)]
+    pub templates: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A peer, with what the user has said about it.
@@ -79,6 +89,8 @@ impl Default for Config {
             ae_title: format!("SIM_{modality}"),
             ris: "RIS".into(),
             pacs: "PACS".into(),
+            reports: true,
+            templates: String::new(),
         };
         Config {
             listen_port: 11113,

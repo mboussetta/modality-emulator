@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::{fs, thread};
 
 use anyhow::{Context, Result};
@@ -16,9 +17,11 @@ use crate::dimse::Dataset;
 use crate::mpps::scheduled_step;
 use crate::scp::{Event, Listener};
 use crate::scu::{self, Query};
-use crate::workflow::{Exam, ImageState, StepState, unscheduled};
+use crate::workflow::{Exam, ImageState, StepState, check_templates, unscheduled};
 
 const LOG_LINES: usize = 1000;
+/// How many stations ask the same RIS for their worklists at a time.
+const CONNECTIONS: usize = 8;
 
 /// What can be done with an exam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -237,11 +240,13 @@ impl Reporter {
     }
 }
 
-/// The systems that an exam goes to.
+/// What the settings say about the exams of a station: the systems they go to, and what is in them.
 #[derive(Clone)]
 struct Route {
     ris: Option<Remote>,
     archive: Option<Remote>,
+    reports: bool,
+    templates: Option<PathBuf>,
 }
 
 /// What waits for the user to agree to a system that is not a test system.
@@ -287,6 +292,8 @@ pub struct App {
     results: Vec<Event>,
     /// Grows with every worklist query, to tell late answers.
     round: u64,
+    /// The same, for the threads.
+    latest_round: Arc<AtomicU64>,
     /// How many worklist answers of this round are missing.
     asking: usize,
     jobs: usize,
@@ -331,6 +338,7 @@ impl App {
             question: None,
             results: Vec::new(),
             round: 0,
+            latest_round: Arc::default(),
             asking: 0,
             jobs: 0,
             loading: true,
@@ -443,6 +451,7 @@ impl App {
         self.asking = 0;
         self.begun.clear();
         let today = chrono::Local::now().format("%Y%m%d").to_string();
+        let mut queues: BTreeMap<String, Vec<_>> = BTreeMap::new();
         for station in self.config.stations.clone() {
             let Some(ris) = self.config.peer(&station.ris).map(Remote::peer) else {
                 continue;
@@ -453,16 +462,36 @@ impl App {
                 date: self.config.today_only.then(|| today.clone()),
                 accession: None,
             };
-            let round = self.round;
-            self.asking += 1;
-            self.spawn(move |reporter| {
-                let found = scu::worklist(&station.ae_title, &ris, &query);
-                reporter.send(Update::Worklist {
-                    round,
-                    station: station.ae_title,
-                    found,
+            let queue = queues.entry(station.ris).or_default();
+            queue.push((station.ae_title, ris, query));
+        }
+        let round = self.round;
+        self.latest_round.store(round, Ordering::Relaxed);
+        for queue in queues.into_values() {
+            self.asking += queue.len();
+            self.jobs += queue.len();
+            let threads = queue.len().min(CONNECTIONS);
+            let queue = Arc::new(Mutex::new(queue.into_iter()));
+            for _ in 0..threads {
+                let (queue, reporter) = (queue.clone(), self.reporter.clone());
+                let latest = self.latest_round.clone();
+                let next = move || queue.lock().ok()?.next();
+                thread::spawn(move || {
+                    while let Some((station, ris, query)) = next() {
+                        // nobody waits for the rest once it was asked for again
+                        let found = if latest.load(Ordering::Relaxed) == round {
+                            scu::worklist(&station, &ris, &query)
+                        } else {
+                            Ok(Vec::new())
+                        };
+                        reporter.send(Update::Worklist {
+                            round,
+                            station,
+                            found,
+                        });
+                    }
                 });
-            });
+            }
         }
     }
 
@@ -633,6 +662,9 @@ impl App {
         Some(Route {
             ris: self.config.peer(&station.ris).filter(|p| p.mpps).cloned(),
             archive: self.config.peer(&station.pacs).cloned(),
+            reports: station.reports,
+            templates: Some(PathBuf::from(&station.templates))
+                .filter(|path| !path.as_os_str().is_empty()),
         })
     }
 
@@ -696,6 +728,7 @@ impl App {
             }
         };
         let route = self.route(station);
+        let sends_files = route.as_ref().is_some_and(|r| r.templates.is_some());
         let (ris, archive) = route.map_or((None, None), |r| (r.ris, r.archive));
         let ris = ris.filter(|_| match action {
             Action::Start | Action::Complete | Action::Discontinue => true,
@@ -710,7 +743,7 @@ impl App {
         if peers.is_empty() {
             self.go_ahead(pending, peers);
         } else {
-            let about = match &pending {
+            let mut about = match &pending {
                 Pending::New { station, item, .. } => {
                     let order = Order::new(station, item.clone());
                     format!("{}, {}", order.patient, order.description)
@@ -721,6 +754,10 @@ impl App {
                     entry.map(about).unwrap_or_default()
                 }
             };
+            if sends_files {
+                about += ". It has your files in place of simulated images, with all that is \
+                          written in their pixels";
+            }
             self.question = Some(Question {
                 peers,
                 about,
@@ -867,8 +904,8 @@ impl Steps<'_> {
             self.step(exam, Action::Start, waiting)?;
         }
         let running = exam.step == StepState::InProgress;
-        let complete = exam.images.len() >= exam.usual_count();
-        if running && !complete && exam.unfinished_end().is_none() {
+        let acquired = exam.is_acquired(self.route.reports);
+        if running && !acquired && exam.unfinished_end().is_none() {
             self.step(exam, Action::Acquire, waiting)?;
         }
         let mut stored = Ok(());
@@ -909,18 +946,21 @@ impl Steps<'_> {
             .context("the station has no PACS");
         let done = match action {
             Action::Start => {
+                if let Some(path) = &self.route.templates {
+                    // now, for the RIS has not heard of the exam yet
+                    check_templates(path).context("not started")?;
+                }
                 exam.start(ris.as_ref()).context("not started")?;
                 "started".into()
             }
             Action::Acquire => {
-                let usual = exam.usual_count();
-                // the rest, if the disk was full before
-                let count = match usual.saturating_sub(exam.images.len()) {
-                    0 => usual,
-                    missing => missing,
-                };
-                exam.acquire(count)?;
-                format!("{} made", objects(count))
+                let before = exam.images.len();
+                exam.acquire_usual(self.route.reports, self.route.templates.as_deref())?;
+                let made = objects(exam.images.len() - before);
+                match exam.unmarked() {
+                    0 => format!("{made} made"),
+                    count => format!("{made} made, {count} without SIMULATED in the pixels"),
+                }
             }
             Action::Store => {
                 let archive = archive?;

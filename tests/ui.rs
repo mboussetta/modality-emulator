@@ -174,10 +174,10 @@ fn one_click_runs_a_full_exam_of_the_worklist() {
     operations(&seen);
 
     screen.click("Run exam");
-    screen.wait("not committed", |w| w.app.exams[0].committed == 20);
+    screen.wait("not committed", |w| w.app.exams[0].committed == 21);
     assert_eq!(screen.clicks, 1);
     assert_eq!(operations(&seen), FULL);
-    assert!(screen.shows("Completed") && screen.shows("20 of 20"));
+    assert!(screen.shows("Completed") && screen.shows("21 of 21"));
     assert!(!screen.shows("Run exam"), "it cannot be run twice");
 }
 
@@ -185,8 +185,8 @@ fn one_click_runs_a_full_exam_of_the_worklist() {
 fn one_click_runs_an_unscheduled_exam() {
     let (port, _seen) = hospital(Hospital::default());
     let mut screen = Screen::set_up("ui-unscheduled", &config(port));
-    screen.click("ECG on ECG1");
-    screen.wait("not committed", |w| w.app.exams[0].committed == 1);
+    screen.click("ECG");
+    screen.wait("not committed", |w| w.app.exams[0].committed == 2);
     assert!(screen.shows("SIMULATED PATIENT"));
 }
 
@@ -202,7 +202,7 @@ fn step_by_step_an_exam_goes_on_with_the_enter_key() {
         screen.press(Key::Enter);
         screen.settle();
     }
-    screen.wait("not committed", |w| w.app.exams[0].committed == 20);
+    screen.wait("not committed", |w| w.app.exams[0].committed == 21);
     assert_eq!(screen.clicks, 2);
     assert_eq!(screen.window.app.exams[0].step, StepState::Completed);
 }
@@ -238,7 +238,7 @@ fn a_system_that_may_be_real_gets_an_exam_only_after_a_yes() {
 
     screen.click("Run exam");
     screen.click("Send");
-    screen.wait("not committed", |w| w.app.exams[0].committed == 20);
+    screen.wait("not committed", |w| w.app.exams[0].committed == 21);
 }
 
 #[test]
@@ -370,6 +370,65 @@ fn stations_and_systems_are_added_and_removed_with_one_click() {
     assert_eq!(screen.config().peers.len(), 2);
     assert_eq!(screen.config().stations[0].ris, "");
     screen.settle();
+}
+
+#[test]
+fn reports_and_templates_are_set_where_the_station_is() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    let templates = dir("ui-templates-in");
+    ct(&templates, "2.25.5");
+    config.stations[1].modality = "MR".into();
+    let mut screen = Screen::set_up("ui-templates", &config);
+    screen.click("Settings");
+    let of = |screen: &Screen, text: &str| {
+        let mut all = screen.texts.iter().filter(|(t, _)| t == text);
+        all.next().unwrap_or_else(|| panic!("no {text:?}")).1
+    };
+    let row = of(&screen, "CT1").center().y;
+    let report = Pos2::new(of(&screen, "Report").min.x + 8.0, row);
+    let template = of(&screen, "Send this file or folder instead").min.x + 20.0;
+    screen.clicks = 0;
+    screen.click_at(report);
+    assert!(!screen.config().stations[0].reports);
+    assert_eq!(screen.clicks, 1);
+    screen.click_at(Pos2::new(template, row));
+    screen.type_in("/gone");
+    screen.press(Key::Enter);
+    assert!(screen.shows("It does not exist."));
+    // as Windows copies a path
+    screen.click("/gone");
+    screen.write(&format!("\"{}\" ", templates.display()));
+    screen.press(Key::Enter);
+    assert!(!screen.shows("It does not exist."));
+    let saved = &screen.config().stations[0].templates;
+    assert_eq!(saved, templates.to_str().unwrap());
+    screen.click("Back to the worklist");
+    screen.settle();
+    // on the button and in the worklist: it is not the usual image that will be sent
+    let marked = |(text, _): &&(String, Rect)| text == "CT (files)";
+    assert_eq!(screen.texts.iter().filter(marked).count(), 2);
+    screen.click("Settings");
+    // a kind without a report has no box for it
+    let mr = of(&screen, "MR").center().y;
+    screen.click_at(Pos2::new(report.x, mr));
+    assert!(screen.config().stations[1].reports);
+}
+
+#[test]
+fn stations_of_one_kind_are_told_apart() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    for (station, kind) in config.stations.iter_mut().zip(["CT", "MG"]) {
+        station.modality = kind.into();
+    }
+    let mut more = config.stations[0].clone();
+    more.ae_title = "CT9".into();
+    let screen = Screen::set_up("ui-kinds-one", &config);
+    assert!(screen.shows("MG") && !screen.shows("CT on CT1"));
+    config.stations.push(more);
+    let screen = Screen::set_up("ui-kinds-two", &config);
+    assert!(screen.shows("CT on CT1") && screen.shows("CT on CT9") && screen.shows("MG"));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 
+use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -435,6 +436,13 @@ fn an_exam_continues_after_a_restart_and_sends_only_what_is_missing() {
         !state.contains("SIM-0001") && !state.contains("بوستة"),
         "{state}"
     );
+    // exams made before there could be several series
+    let mut old: serde_json::Value = serde_json::from_str(&state).unwrap();
+    for image in old["images"].as_array_mut().unwrap() {
+        image.as_object_mut().unwrap().remove("series").unwrap();
+    }
+    std::fs::write(place.join("exam.json"), old.to_string()).unwrap();
+    assert_eq!(Exam::open(&place).unwrap().images.len(), 2);
 }
 
 #[test]
@@ -661,10 +669,15 @@ fn the_command_line_program_runs_an_exam() {
     let (port, seen) = fake_ris(vec![secret_item()], 0);
     let (code, printed) = cli_exam(port, &[]);
     assert_eq!(code, 0, "{printed}");
-    assert!(printed.contains("stored: 2 of 2\nexam: completed"));
-    let asked: Vec<u16> = seen.try_iter().map(|(field, ..)| field).collect();
-    // find, start, two images, end
-    assert_eq!(asked, [0x0020, 0x0140, 0x0001, 0x0001, 0x0120]);
+    assert!(printed.contains("stored: 3 of 3\nexam: completed"));
+    let asked = || seen.try_iter().map(|(field, ..)| field).collect::<Vec<_>>();
+    // find, start, two images and their dose report, end
+    assert_eq!(asked(), [0x0020, 0x0140, 0x0001, 0x0001, 0x0001, 0x0120]);
+
+    let (code, printed) = cli_exam(port, &["--no-reports"]);
+    assert_eq!(code, 0, "{printed}");
+    assert!(printed.contains("stored: 2 of 2"), "{printed}");
+    asked();
 
     let (code, printed) = cli_exam(port, &["--discontinue"]);
     assert_eq!(code, 0, "{printed}");
@@ -675,6 +688,34 @@ fn the_command_line_program_runs_an_exam() {
     let (empty, _seen) = fake_ris(vec![], 0);
     assert_eq!(cli_exam(empty, &[]).0, 1);
     assert_eq!(cli_exam(port, &["--no-such-option"]).0, 2);
+}
+
+#[test]
+fn the_command_line_program_sends_templates_that_it_can_clean() {
+    let templates = dir("cli-templates");
+    ct(&templates, "2.25.77");
+    let (port, seen) = fake_ris(vec![secret_item()], 0);
+    let peer = format!("RIS@127.0.0.1:{port}");
+    let exams = dir("cli-template-exams");
+    let run = |template: &Path| {
+        let (template, exams) = (template.to_str().unwrap(), exams.to_str().unwrap());
+        let start = ["exam", "--station", "CT1", "--dir", exams, "--template"];
+        let peers = ["--worklist", &peer, "--mpps", &peer, "--store", &peer];
+        cli(&start
+            .into_iter()
+            .chain([template])
+            .chain(peers)
+            .collect::<Vec<_>>())
+    };
+    let (code, printed) = run(&templates);
+    assert_eq!(code, 0, "{printed}");
+    assert!(printed.contains("stored: 1 of 1"), "{printed}");
+    seen.try_iter().count();
+
+    // found out before the RIS is told of a start
+    let (code, printed) = run(&dir("cli-templates-none"));
+    assert_eq!(code, 1, "{printed}");
+    assert_eq!(seen.try_iter().count(), 0);
 }
 
 /// A PACS that fails must not leave the order in progress at the RIS.
@@ -724,7 +765,7 @@ fn the_command_line_program_fails_unless_every_image_is_committed() {
     };
     let (code, printed) = cli_exam(pacs(true, sender.clone()), &["--commit", "PEER"]);
     assert_eq!(code, 1, "{printed}");
-    assert!(printed.contains("committed: 1 of 2"), "{printed}");
+    assert!(printed.contains("committed: 2 of 3"), "{printed}");
     assert!(printed.contains("0112H"), "{printed}");
     // the program answers the report before it exits
     let next = || {

@@ -1,6 +1,8 @@
 //! The window: worklist, exams, log and settings. Everything is on one screen and saved as it is
 //! changed, for the fewest clicks.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,7 +15,7 @@ use eframe::{Frame, egui};
 
 use crate::app::{Action, App, Entry};
 use crate::config::{Config, Remote, Station};
-use crate::modality::KINDS;
+use crate::modality::{KINDS, kind_of};
 use crate::workflow::StepState;
 
 pub const APP_NAME: &str = "DICOM Modality Emulator";
@@ -39,6 +41,9 @@ struct Settings {
     focus: bool,
     /// A field or a list has the keyboard, so Escape is for that.
     typing: bool,
+    /// Whether these paths of templates lead somewhere. Asked once: the disk may be a slow one of
+    /// the network.
+    found: BTreeMap<String, bool>,
 }
 
 impl Settings {
@@ -50,6 +55,7 @@ impl Settings {
             renaming: None,
             focus: true,
             typing: false,
+            found: BTreeMap::new(),
         }
     }
 
@@ -85,6 +91,8 @@ impl Settings {
         }
         for station in &mut self.draft.stations {
             station.ae_title = station.ae_title.trim().into();
+            // Windows copies a path with quotes around it
+            station.templates = station.templates.trim_matches([' ', '"']).into();
         }
         if self.draft == app.config && !app.is_new {
             self.refused = None;
@@ -231,9 +239,25 @@ impl Window {
         let mut run = None;
         ui.horizontal_wrapped(|ui| {
             ui.label("Unscheduled exam:");
-            for (i, station) in self.app.config.stations.iter().enumerate() {
-                let text = format!("{} on {}", station.modality, station.ae_title);
-                let hover = "An exam that nobody has ordered, with a made-up patient";
+            let stations = &self.app.config.stations;
+            for (i, station) in stations.iter().enumerate() {
+                let kind = kind_of(&station.modality);
+                let alike = stations.iter().filter(|s| s.modality == station.modality);
+                let text = if alike.count() > 1 {
+                    format!("{} on {}", station.modality, station.ae_title)
+                } else {
+                    station.modality.clone()
+                };
+                let mut hover = format!(
+                    "{} on {}: an exam that nobody has ordered, with a made-up patient",
+                    kind.name, station.ae_title
+                );
+                let text = if station.templates.is_empty() {
+                    text
+                } else {
+                    hover += &format!(". It sends {}", station.templates);
+                    format!("{text} (files)")
+                };
                 if ui.button(text).on_hover_text(hover).clicked() {
                     run = Some(i);
                 }
@@ -278,10 +302,18 @@ impl Window {
             if button.inner.clicked() {
                 run = Some(i);
             }
+            let mut stations = self.app.config.stations.iter();
+            let sends_files =
+                stations.any(|s| s.ae_title == order.station && !s.templates.is_empty());
+            let kind = format!(
+                "{}{}",
+                order.modality,
+                if sends_files { " (files)" } else { "" }
+            );
             for value in [
                 &order.time,
                 &order.station,
-                &order.modality,
+                &kind,
                 &order.patient,
                 &order.patient_id,
                 &order.accession,
@@ -438,7 +470,7 @@ impl Window {
         ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             systems(ui, settings, &mut self.app);
             ui.add_space(12.0);
-            stations(ui, &mut settings.draft);
+            stations(ui, settings);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let label = ui.label("Port of this computer for commitment results:");
@@ -667,12 +699,24 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
     }
 }
 
-fn stations(ui: &mut Ui, draft: &mut Config) {
+fn stations(ui: &mut Ui, settings: &mut Settings) {
+    let Settings { draft, found, .. } = settings;
     ui.heading("Stations");
     let mut remove = None;
     let names: Vec<String> = draft.peers.iter().map(|p| p.name.clone()).collect();
     Grid::new("stations").show(ui, |ui| {
-        let heads = heads(ui, ["Kind", "AE title", "RIS", "PACS", ""]);
+        let heads = heads(
+            ui,
+            [
+                "Kind",
+                "AE title",
+                "RIS",
+                "PACS",
+                "Report",
+                "Send this file or folder instead",
+                "",
+            ],
+        );
         for (i, station) in draft.stations.iter_mut().enumerate() {
             let kinds = KINDS.map(|kind| kind.code.to_owned());
             choice(ui, ("kind", i), &mut station.modality, &kinds, heads[0]);
@@ -681,19 +725,43 @@ fn stations(ui: &mut Ui, draft: &mut Config) {
             systems.push(String::new());
             choice(ui, ("ris", i), &mut station.ris, &systems, heads[2]);
             choice(ui, ("pacs", i), &mut station.pacs, &systems, heads[3]);
-            if ui.button("Remove").clicked() {
-                remove = Some(i);
+            if kind_of(&station.modality).report.is_some() {
+                ui.add(Checkbox::without_text(&mut station.reports))
+                    .on_hover_text("Make a report after the images")
+                    .labelled_by(heads[4]);
+            } else {
+                ui.label("");
             }
+            let templates = field(ui, &mut station.templates, 230.0, heads[5]).on_hover_text(
+                "Path of a DICOM file, or of a folder with them. They are sent in place of \
+                 made-up images, with the patient and the UIDs of the exam. What is written in \
+                 the pixels stays: look at them first. Compressed ones do not get the mark \
+                 SIMULATED.",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                let path = station.templates.trim_matches([' ', '"']);
+                let mut exists = || {
+                    *found
+                        .entry(path.into())
+                        .or_insert_with(|| Path::new(path).exists())
+                };
+                if !path.is_empty() && !templates.has_focus() && !exists() {
+                    ui.colored_label(ui.visuals().error_fg_color, "It does not exist.");
+                }
+            });
             ui.end_row();
         }
     });
     if let Some(index) = remove {
         draft.stations.remove(index);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Add a station:");
         for kind in &KINDS {
-            if ui.button(kind.code).clicked() {
+            if ui.button(kind.code).on_hover_text(kind.name).clicked() {
                 let taken = |title: &str| draft.stations.iter().any(|s| s.ae_title == title);
                 let ae_title = free_name(&format!("SIM_{}", kind.code), taken);
                 // most hospitals have one of each
@@ -704,6 +772,8 @@ fn stations(ui: &mut Ui, draft: &mut Config) {
                     ae_title,
                     ris: last.map_or_else(first, |s| s.ris.clone()),
                     pacs: last.map_or_else(first, |s| s.pacs.clone()),
+                    reports: true,
+                    templates: String::new(),
                 });
             }
         }

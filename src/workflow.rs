@@ -3,7 +3,7 @@
 //! Each exam has a directory of its own, updated after every step, so it can be reopened:
 //! `exam.json` (state and UIDs, no patient data), `worklist.dcm` and the images.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -42,6 +42,12 @@ pub struct Image {
     pub sop_class: String,
     pub sop_instance: String,
     pub state: ImageState,
+    /// Its series, if that is not the one of the exam: a report, or a template that was replayed.
+    #[serde(default)]
+    pub(crate) series: Option<String>,
+    /// "SIMULATED" is in its tags, but could not be burned into its pixels.
+    #[serde(default)]
+    pub(crate) unmarked: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,7 +87,7 @@ struct Ending {
     time: String,
 }
 
-fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     format!("2.25.{}", uuid::Uuid::new_v4().as_u128())
 }
 
@@ -117,13 +123,27 @@ fn now() -> (String, String) {
     )
 }
 
-fn write_file(object: Dataset, sop_class: &str, sop_instance: &str, path: &Path) -> Result<()> {
+pub(crate) fn write_file(
+    object: Dataset,
+    sop_class: &str,
+    sop_instance: &str,
+    transfer_syntax: &str,
+    path: &Path,
+) -> Result<()> {
     let meta = FileMetaTableBuilder::new()
         .media_storage_sop_class_uid(sop_class)
         .media_storage_sop_instance_uid(sop_instance)
-        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN);
+        .transfer_syntax(transfer_syntax);
     object.with_meta(meta)?.write_to_file(path)?;
+    // before anything says that it is there; Windows wants the file open for writing
+    OpenOptions::new().append(true).open(path)?.sync_all()?;
     Ok(())
+}
+
+/// Finds out whether an exam could send this DICOM file, or all those in the folder, before
+/// anybody is told that the exam has started.
+pub fn check_templates(path: &Path) -> Result<()> {
+    modality::replay::check(path)
 }
 
 /// Replaces the file in one go, so that a crash leaves the old contents or the new ones.
@@ -174,6 +194,7 @@ impl Exam {
             exam.item.clone(),
             uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND,
             &exam.step_uid,
+            uids::EXPLICIT_VR_LITTLE_ENDIAN,
             &exam.dir.join("worklist.dcm"),
         )?;
         exam.save()?;
@@ -202,8 +223,32 @@ impl Exam {
     }
 
     pub fn image_path(&self, index: usize) -> PathBuf {
-        self.dir
-            .join(format!("{}.dcm", self.images[index].sop_instance))
+        self.file(&self.images[index])
+    }
+
+    pub(crate) fn file(&self, image: &Image) -> PathBuf {
+        self.dir.join(format!("{}.dcm", image.sop_instance))
+    }
+
+    /// The images in the series of the exam itself: neither reports nor templates.
+    pub(crate) fn own_images(&self) -> impl Iterator<Item = &Image> {
+        self.images.iter().filter(|i| i.series.is_none())
+    }
+
+    /// Every series with its objects. There is one even if there are no objects.
+    pub(crate) fn series(&self) -> Vec<(&str, Vec<&Image>)> {
+        let mut series: Vec<(&str, Vec<&Image>)> = Vec::new();
+        for image in &self.images {
+            let uid = image.series.as_ref().unwrap_or(&self.series_uid);
+            match series.iter_mut().find(|s| s.0 == uid) {
+                Some((_, images)) => images.push(image),
+                None => series.push((uid, vec![image])),
+            }
+        }
+        if series.is_empty() {
+            series.push((&self.series_uid, Vec::new()));
+        }
+        series
     }
 
     pub fn modality(&self) -> String {
@@ -268,25 +313,98 @@ impl Exam {
         self.save()
     }
 
-    /// Makes images, or waveforms.
-    pub fn acquire(&mut self, count: usize) -> Result<()> {
+    fn expect_acquiring(&self) -> Result<()> {
         self.expect(StepState::InProgress)?;
-        self.expect_ending(None)?;
-        let result = (0..count).try_for_each(|_| -> Result<()> {
+        self.expect_ending(None)
+    }
+
+    /// Makes images, waveforms or documents, whatever the modality makes.
+    pub fn acquire(&mut self, count: usize) -> Result<()> {
+        self.expect_acquiring()?;
+        let result = (0..count).try_for_each(|_| {
             let sop_instance = new_uid();
-            let object = modality::object(self, self.images.len() + 1, &sop_instance);
-            let sop_class = object.element(tags::SOP_CLASS_UID)?.to_str()?.into_owned();
-            let path = self.dir.join(format!("{sop_instance}.dcm"));
-            write_file(object, &sop_class, &sop_instance, &path)?;
-            self.images.push(Image {
-                sop_class,
-                sop_instance,
-                state: ImageState::Acquired,
-            });
-            Ok(())
+            let number = self.own_images().count() + 1;
+            let object = modality::object(self, number, &sop_instance);
+            self.add(object, sop_instance, None)
         });
         self.save()?; // also the images made before a failure
         result
+    }
+
+    /// Makes the report on the images, if this modality has one and the images are not in one yet.
+    pub fn report(&mut self) -> Result<()> {
+        self.expect_acquiring()?;
+        if let Some(make) = self.due_report() {
+            let (series, sop_instance) = (new_uid(), new_uid());
+            let object = modality::report(self, make, &series, &sop_instance);
+            self.add(object, sop_instance, Some(series))?;
+        }
+        self.save()
+    }
+
+    fn due_report(&self) -> Option<modality::Report> {
+        let unreported = self.images.last().is_some_and(|i| i.series.is_none());
+        let report = modality::kind_of(&self.modality()).report;
+        report.filter(|_| unreported)
+    }
+
+    fn add(&mut self, object: Dataset, sop_instance: String, series: Option<String>) -> Result<()> {
+        let sop_class = object.element(tags::SOP_CLASS_UID)?.to_str()?.into_owned();
+        let image = Image {
+            sop_class,
+            sop_instance,
+            state: ImageState::Acquired,
+            series,
+            unmarked: false,
+        };
+        write_file(
+            object,
+            &image.sop_class,
+            &image.sop_instance,
+            uids::EXPLICIT_VR_LITTLE_ENDIAN,
+            &self.file(&image),
+        )?;
+        self.images.push(image);
+        Ok(())
+    }
+
+    /// Takes the DICOM file, or all those in the folder, as what this exam made, with its patient
+    /// in place of theirs and with new UIDs.
+    pub fn replay(&mut self, path: &Path) -> Result<()> {
+        self.expect_acquiring()?;
+        let images = modality::replay::read(self, path)?;
+        self.images.extend(images);
+        self.save()
+    }
+
+    /// How many of its images are sent without "SIMULATED" in their pixels.
+    pub fn unmarked(&self) -> usize {
+        self.images.iter().filter(|i| i.unmarked).count()
+    }
+
+    /// Makes what is missing of what an exam of this modality has, or all of it once more if
+    /// nothing is. With templates, those.
+    pub fn acquire_usual(&mut self, reports: bool, templates: Option<&Path>) -> Result<()> {
+        if let Some(path) = templates {
+            return self.replay(path);
+        }
+        let usual = self.usual_count();
+        let missing = match usual.saturating_sub(self.own_images().count()) {
+            0 if self.is_acquired(reports) => usual,
+            missing => missing,
+        };
+        self.acquire(missing)?;
+        if reports {
+            self.report()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the exam has all that is usual, or templates in place of it.
+    pub fn is_acquired(&self, reports: bool) -> bool {
+        let replayed = self.images.first().is_some_and(|i| i.series.is_some());
+        let enough = self.own_images().count() >= self.usual_count();
+        replayed || enough && !(reports && self.due_report().is_some())
     }
 
     /// Sends the images that the archive does not have yet, or did not take charge of.

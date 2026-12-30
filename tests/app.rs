@@ -69,14 +69,14 @@ fn the_worklist_is_there_after_launch_and_one_call_runs_a_full_exam() {
     app.run_order(0, false);
     assert!(app.worklist.is_empty(), "it cannot be started twice");
     wait(&mut app, "not committed", |app| {
-        app.exams[0].committed == 20
+        app.exams[0].committed == 21
     });
     settle(&mut app);
     assert_eq!(operations(&seen), FULL);
     let exam = &app.exams[0];
     assert_eq!(
         (exam.step, exam.stored, exam.total),
-        (StepState::Completed, 20, 20)
+        (StepState::Completed, 21, 21)
     );
     assert!(exam.offers().is_empty() && exam.error.is_none());
 }
@@ -87,7 +87,7 @@ fn an_unscheduled_exam_needs_no_ris() {
     let mut app = app("app-unscheduled", &config(port));
     operations(&seen);
     app.run_unscheduled(1, false);
-    wait(&mut app, "not committed", |app| app.exams[0].committed == 1);
+    wait(&mut app, "not committed", |app| app.exams[0].committed == 2);
     assert_eq!(app.exams[0].modality, "ECG");
     assert_eq!(
         operations(&seen),
@@ -134,7 +134,7 @@ fn step_by_step_offers_what_can_be_done_next() {
         assert!(app.exams[0].error.is_none(), "{:?}", app.exams[0].error);
     }
     wait(&mut app, "not committed", |app| {
-        app.exams[0].committed == 20
+        app.exams[0].committed == 21
     });
 }
 
@@ -180,7 +180,7 @@ fn a_failed_exam_says_why_and_can_be_finished() {
     FAILING.store(false, SeqCst);
     app.perform(app.exams[0].id, Action::Finish);
     wait(&mut app, "not committed", |app| {
-        app.exams[0].committed == 20
+        app.exams[0].committed == 21
     });
     assert!(app.exams[0].error.is_none());
 }
@@ -193,7 +193,7 @@ fn objects_that_the_archive_lost_are_sent_again() {
     });
     let mut app = app("app-lost", &config(port));
     app.run_order(0, false);
-    wait(&mut app, "no answer", |app| app.exams[0].committed == 19);
+    wait(&mut app, "no answer", |app| app.exams[0].committed == 20);
     settle(&mut app);
     let exam = &app.exams[0];
     assert!(
@@ -231,7 +231,7 @@ fn other_than_test_systems_are_sent_to_only_after_a_confirmation() {
     assert!(app.question().is_some());
     app.answer(true);
     settle(&mut app);
-    assert_eq!(app.exams[0].stored, 20);
+    assert_eq!(app.exams[0].stored, 21);
     app.perform(id, Action::Finish);
     assert!(app.question().is_none(), "asked once for each exam");
     settle(&mut app);
@@ -259,7 +259,7 @@ fn exams_are_there_again_after_a_restart() {
     assert_eq!(app.exams[0].patient, "SECRET NAME");
     app.perform(app.exams[0].id, Action::Finish);
     wait(&mut app, "not committed", |app| {
-        app.exams[0].committed == 20
+        app.exams[0].committed == 21
     });
 }
 
@@ -348,7 +348,7 @@ fn the_ris_hears_of_the_exam_and_the_archive_gets_the_objects() {
     let mut app = app("app-two", &config);
     app.run_order(0, false);
     wait(&mut app, "not committed", |app| {
-        app.exams[0].committed == 20
+        app.exams[0].committed == 21
     });
     let [create, store, set, action] = FULL;
     assert_eq!(operations(&asked), [Operation::CFind as u16, create, set]);
@@ -395,7 +395,7 @@ fn what_the_archive_has_not_answered_is_not_committed() {
     app.run_order(0, false);
     settle(&mut app);
     let exam = &app.exams[0];
-    assert!(exam.waiting && exam.committed == 0 && exam.stored == 20);
+    assert!(exam.waiting && exam.committed == 0 && exam.stored == 21);
     assert_eq!(exam.offers(), [Action::Commit]);
 }
 
@@ -432,4 +432,71 @@ fn an_exam_that_the_ris_knows_of_does_not_end_without_it() {
     app.perform(app.exams[0].id, Action::Discontinue);
     settle(&mut app);
     assert_eq!(app.exams[0].step, StepState::Discontinued);
+}
+
+#[test]
+fn a_station_makes_reports_unless_told_not_to() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.stations[1].reports = false;
+    let mut app = app("app-no-report", &config);
+    app.run_unscheduled(1, false);
+    wait(&mut app, "not committed", |app| app.exams[0].committed == 1);
+    assert_eq!(app.exams[0].total, 1);
+}
+
+#[test]
+fn a_station_with_templates_sends_those() {
+    let (port, seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    let templates = dir("app-templates-in");
+    for i in 1..=3 {
+        ct(&templates, &format!("2.25.{i}"));
+    }
+    config.stations[0].templates = templates.display().to_string();
+    let mut app = app("app-templates", &config);
+    app.run_order(0, false);
+    wait(&mut app, "not committed", |app| app.exams[0].committed == 3);
+    settle(&mut app);
+    operations(&seen);
+
+    // a folder that is gone stops the exam before the RIS hears of it
+    config.stations[0].templates = "/gone".into();
+    app.apply(config.clone()).unwrap();
+    app.run_unscheduled(0, false);
+    settle(&mut app);
+    assert_eq!(app.exams[0].step, StepState::Scheduled);
+    let error = app.exams[0].error.as_ref().unwrap();
+    assert!(
+        error.contains("not started: cannot read the templates"),
+        "{error}"
+    );
+    config.stations[0].templates = templates.display().to_string();
+    app.apply(config).unwrap();
+    app.perform(app.exams[0].id, Action::Finish);
+    wait(&mut app, "not committed", |app| app.exams[0].committed == 3);
+
+    // before they go to a system that may be a real one, they are named
+    let mut config = app.config.clone();
+    config.peers[1].test_system = false;
+    app.apply(config).unwrap();
+    app.run_unscheduled(0, false);
+    assert!(app.question().unwrap().1.contains("your files"));
+}
+
+/// A hospital has more devices than its RIS wants connections at a time.
+#[test]
+fn every_station_gets_its_worklist() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.stations = Config::default().stations;
+    config.stations[7].ae_title = "CT1".into();
+    let app = app("app-many", &config);
+    assert!(app.problems().is_empty(), "{:?}", app.problems());
+    let answers = app
+        .log
+        .iter()
+        .filter(|l| l.text.contains("in the worklist"));
+    assert_eq!(answers.count(), config.stations.len());
+    assert_eq!(app.worklist.len(), 1);
 }

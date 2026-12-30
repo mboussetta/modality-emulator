@@ -7,9 +7,9 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 
 use crate::dimse::Dataset;
-use crate::modality::{code, is_waveform};
+use crate::modality::{code, is_image};
 use crate::scu::reference;
-use crate::workflow::Exam;
+use crate::workflow::{Exam, Image};
 
 pub(crate) fn text(tag: Tag, vr: VR, value: &str) -> DataElement<Dataset> {
     DataElement::new(tag, vr, PrimitiveValue::from(value))
@@ -137,31 +137,35 @@ pub(crate) fn ended(exam: &Exam, completed: bool, date: &str, time: &str) -> Dat
     } else {
         "DISCONTINUED"
     };
-    let objects = |waveforms: bool| {
-        let images = exam.images.iter();
-        let images = images.filter(|i| is_waveform(&i.sop_class) == waveforms);
-        let references = images.map(|i| reference(&i.sop_class, &i.sop_instance));
-        references.collect()
+    let series = |(uid, objects): (&str, Vec<&Image>)| {
+        let (images, others): (Vec<&Image>, Vec<&Image>) =
+            objects.iter().partition(|i| is_image(&i.sop_class));
+        let references = |objects: Vec<&Image>| {
+            let objects = objects.iter();
+            objects
+                .map(|i| reference(&i.sop_class, &i.sop_instance))
+                .collect()
+        };
+        Dataset::from_element_iter([
+            DataElement::empty(tags::RETRIEVE_AE_TITLE, VR::AE),
+            text(tags::SERIES_DESCRIPTION, VR::LO, SIMULATED),
+            DataElement::empty(tags::PERFORMING_PHYSICIAN_NAME, VR::PN),
+            DataElement::empty(tags::OPERATORS_NAME, VR::PN),
+            sequence(tags::REFERENCED_IMAGE_SEQUENCE, references(images)),
+            text(tags::PROTOCOL_NAME, VR::LO, SIMULATED),
+            text(tags::SERIES_INSTANCE_UID, VR::UI, uid),
+            sequence(
+                tags::REFERENCED_NON_IMAGE_COMPOSITE_SOP_INSTANCE_SEQUENCE,
+                references(others),
+            ),
+        ])
     };
-    // there has to be a series even if it has no images
-    let series = Dataset::from_element_iter([
-        DataElement::empty(tags::RETRIEVE_AE_TITLE, VR::AE),
-        text(tags::SERIES_DESCRIPTION, VR::LO, SIMULATED),
-        DataElement::empty(tags::PERFORMING_PHYSICIAN_NAME, VR::PN),
-        DataElement::empty(tags::OPERATORS_NAME, VR::PN),
-        sequence(tags::REFERENCED_IMAGE_SEQUENCE, objects(false)),
-        text(tags::PROTOCOL_NAME, VR::LO, SIMULATED),
-        text(tags::SERIES_INSTANCE_UID, VR::UI, &exam.series_uid),
-        sequence(
-            tags::REFERENCED_NON_IMAGE_COMPOSITE_SOP_INSTANCE_SEQUENCE,
-            objects(true),
-        ),
-    ]);
+    let series = exam.series().into_iter().map(series).collect();
     let mut data = Dataset::from_element_iter([
         text(tags::PERFORMED_PROCEDURE_STEP_END_DATE, VR::DA, date),
         text(tags::PERFORMED_PROCEDURE_STEP_END_TIME, VR::TM, time),
         text(tags::PERFORMED_PROCEDURE_STEP_STATUS, VR::CS, status),
-        sequence(tags::PERFORMED_SERIES_SEQUENCE, vec![series]),
+        sequence(tags::PERFORMED_SERIES_SEQUENCE, series),
     ]);
     if !completed {
         // from DICOM PS3.16, CID 9300

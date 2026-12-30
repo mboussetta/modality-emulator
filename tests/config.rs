@@ -12,7 +12,19 @@ fn there_is_a_station_of_every_kind_to_begin_with() {
         .iter()
         .map(|s| s.modality.as_str())
         .collect();
-    assert_eq!(kinds, ["CT", "DX", "US", "ECG", "XA", "HD"]);
+    assert_eq!(
+        kinds,
+        [
+            "CT", "MR", "CR", "DX", "MG", "IO", "PX", "RF", "XA", "US", "IVUS", "ECG", "EPS", "HD",
+            "NM", "PT", "ES", "XC", "OP", "OPT", "OT", "DOC"
+        ]
+    );
+    assert!(
+        config
+            .stations
+            .iter()
+            .all(|s| s.reports && s.templates.is_empty())
+    );
     config.check().unwrap();
     assert!(config.peers.iter().all(|p| p.test_system));
     let station = &config.stations[0];
@@ -66,4 +78,20 @@ fn settings_that_cannot_work_are_refused() {
     refused("no listener port", |c| c.listen_port = 0);
     refused("unknown peer", |c| c.stations[0].ris = "gone".into());
     refused("unknown kind", |c| c.stations[0].modality = "??".into());
+}
+
+/// Settings of before there were reports and templates.
+#[test]
+fn older_settings_can_still_be_read() {
+    let dir = dir("config-older");
+    let mut config = Config::default();
+    config.save(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let contents = std::fs::read_to_string(&path).unwrap();
+    let new = |line: &&str| !line.starts_with("reports") && !line.starts_with("templates");
+    let older: Vec<_> = contents.lines().filter(new).collect();
+    assert!(older.len() < contents.lines().count());
+    std::fs::write(&path, older.join("\n")).unwrap();
+    config = Config::load(&dir).unwrap().unwrap();
+    assert_eq!(config, Config::default());
 }

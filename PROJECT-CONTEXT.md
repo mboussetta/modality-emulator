@@ -1,6 +1,6 @@
 # PROJECT-CONTEXT: DICOM Modality Emulator
 
-Last refreshed: 2026-12-30 (phase 3 complete). Update this file when the architecture or commands change.
+Last refreshed: 2026-12-30 (phase 4 complete). Update this file when the architecture or commands change.
 
 ## What it is
 
@@ -8,8 +8,8 @@ A desktop application for Linux and Windows that behaves like DICOM imaging equi
 network. It is meant for testing RIS, PACS and CVIS systems without a real scanner.
 It is a test tool, not a medical device: everything it generates is synthetic.
 
-**Status: phases 0 to 3 complete.** The application and the command-line program run full exams for CT,
-DX, US, ECG, XA and hemodynamics (HD).
+**Status: phases 0 to 4 complete.** The application and the command-line program run full exams for the
+22 kinds of equipment in `KINDS` (`src/modality/mod.rs`), or send the user's own files.
 
 ## Stack
 
@@ -31,7 +31,8 @@ DX, US, ECG, XA and hemodynamics (HD).
 | `src/config.rs` | Stations and peers, in `config.toml`; where the application keeps its files | exists |
 | `src/workflow.rs` | Exam state machine; each exam in a folder: `exam.json` (states, UIDs), `worklist.dcm`, objects | exists |
 | `src/mpps.rs` | Contents of the MPPS messages | exists |
-| `src/modality/` | What each modality makes: `mod.rs` the list of kinds, `image.rs` pixels, `waveform.rs` ECG and pressures | six kinds; more in phase 4 |
+| `src/modality/` | What each modality makes: `mod.rs` the list of kinds, `image.rs` pixels and OT, `xray.rs`, `scan.rs` (MR, NM, PT, US, IVUS), `photo.rs` (ES, XC, OP, OPT), `waveform.rs` (ECG, EPS, HD), `report.rs` dose and echo reports, `document.rs` PDFs | exists |
+| `src/modality/replay.rs` | Sends the user's own files: cleans them of their patient, or refuses | exists |
 | `src/dimse.rs` | C-* and N-* commands; whole messages over an association | exists |
 | `src/scu.rs` | Outgoing services: echo, store, worklist, MPPS, storage commitment | exists; more in phase 5 |
 | `src/scp.rs` | Listener: echo, store, commitment results | exists |
@@ -60,7 +61,10 @@ Known limits, to lift when a need shows up:
 - `scu` cannot cancel a query (C-CANCEL); a worklist answer stops at 10 000 items.
 
 - A station has one RIS, for its worklist and its MPPS both, and one PACS, for storage and commitment.
-- An exam has one series. Phase 4 starts with lifting this: a dose report next to images needs its own.
+- Replay keeps compressed pixels as they are: no burned-in mark, only the notes in front of a JPEG are
+  taken out. Undeclared text in pixels and ICC profiles stay. The README tells the user.
+- The dose reports were checked by hand with PixelMed's `DicomSRValidator`. It is from 2018 and knows only
+  the older SRT codes, so the SNOMED codes were translated in a copy first. No script in this repository.
 - The application reads every exam ever made when it starts, and never deletes one.
 
 Out of scope: DICOMweb, UPS, fault injection.
@@ -84,11 +88,14 @@ CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two 
 ## Conventions
 
 - Tests first. Review by the four roles (PM, architect, developer, QA) before each commit.
+- An exam has the series of its images, and one more for each report or replayed series
+  (`Image.series`). MPPS lists all of them.
 - **Safety:** every generated image carries a burned-in "SIMULATED" mark and says so in its tags.
   Peers count as test systems by default; sending to any other peer needs a confirmation.
 - **Privacy:** never log patient data, only statuses and UIDs. (The `worklist` command also lists
-  accession numbers: scripts need them to choose an exam.) Strip identifiers from imported
-  templates. `*.dcm` is git-ignored, but DICOM files without that
+  accession numbers: scripts need them to choose an exam.) Errors about templates do not name the
+  file: paths of exports have names of patients. What replay cannot clean it refuses; when adding to what
+  it keeps, compare with PS3.15 table E.1-1. `*.dcm` is git-ignored, but DICOM files without that
   extension are not: check what you stage.
 - **Fewest clicks:** a full scheduled exam is one click. The only question is before sending to a peer that is
   not a test system; it starts on Cancel. Settings save themselves and have an undo.
@@ -101,6 +108,8 @@ CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two 
 
 ## Domain terms
 
+- **Kind:** a type of equipment, by its DICOM modality code where it has one.
+- **Template:** a DICOM file of the user that a station sends in place of what it would make.
 - **Station:** one emulated device, a modality type plus its own AE title.
 - **Peer:** a remote DICOM system (RIS, PACS, printer), given by AE title, host and port.
 - **Exam:** one run of the workflow: worklist item, MPPS, objects sent, storage commitment.

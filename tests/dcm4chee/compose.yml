@@ -27,7 +27,8 @@ services:
   # The emulator runs here, in the archive's network: the archive calls it back with the storage
   # commitment result, and a firewall usually stops containers from reaching the host.
   station:
-    image: debian:trixie-slim
+    # it runs what the host has built, so its C library must be as new as that of the host
+    image: archlinux:base
     init: true
     command: sleep infinity
     volumes: [../../target:/target]

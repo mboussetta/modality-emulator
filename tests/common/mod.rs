@@ -111,6 +111,8 @@ pub fn fake_peer(
                 uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
                 uids::CT_IMAGE_STORAGE,
                 uids::TWELVE_LEAD_ECG_WAVEFORM_STORAGE,
+                uids::X_RAY_RADIATION_DOSE_SR_STORAGE,
+                uids::ENCAPSULATED_PDF_STORAGE,
                 uids::VERIFICATION,
             ] {
                 options = options.with_abstract_syntax(class);
@@ -313,6 +315,8 @@ pub fn config(port: u16) -> Config {
                 ae_title: format!("{modality}1"),
                 ris: if modality == "CT" { "RIS" } else { "" }.into(),
                 pacs: "PACS".into(),
+                reports: true,
+                templates: String::new(),
             })
             .into(),
         peers: vec![remote("RIS"), remote("PACS")],

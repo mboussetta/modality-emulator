@@ -1,7 +1,14 @@
-//! The objects that each kind of modality makes: synthetic images and waveforms.
+//! The objects that each kind of modality makes: synthetic images, waveforms, documents and
+//! reports.
 
+mod document;
 mod image;
+mod photo;
+pub(crate) mod replay;
+mod report;
+mod scan;
 mod waveform;
+mod xray;
 
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
@@ -11,43 +18,85 @@ use crate::mpps::{
     IDENTITY, SIMULATED, copy, copy_as, copy_present, scheduled_step, sequence, step_reference,
     text,
 };
-use crate::workflow::Exam;
+use crate::workflow::{Exam, new_uid};
 
-type Elements = Vec<DataElement<Dataset>>;
+pub(crate) type Elements = Vec<DataElement<Dataset>>;
+pub(crate) type Report = fn(&Exam) -> Elements;
 
 pub struct Kind {
     /// The value of Modality (0008,0060).
     pub code: &'static str,
-    /// How many objects an exam has, unless told otherwise.
+    /// What a person calls it.
+    pub name: &'static str,
+    /// How many objects an exam has, unless told otherwise. Its report comes on top of them.
     pub usual: usize,
     /// What is particular to object `number` of an exam, counted from 1. Includes its SOP class.
     make: fn(&Exam, usize) -> Elements,
+    /// What it says about the exam once it has the images, in a series of its own.
+    pub(crate) report: Option<Report>,
 }
 
-const fn kind(code: &'static str, usual: usize, make: fn(&Exam, usize) -> Elements) -> Kind {
-    Kind { code, usual, make }
+const fn kind(
+    code: &'static str,
+    name: &'static str,
+    usual: usize,
+    make: fn(&Exam, usize) -> Elements,
+    report: Option<Report>,
+) -> Kind {
+    Kind {
+        code,
+        name,
+        usual,
+        make,
+        report,
+    }
 }
+
+const DOSE: Option<Report> = Some(report::projection_dose);
+const PDF: Option<Report> = Some(document::report);
 
 /// What a station can be.
-pub const KINDS: [Kind; 6] = [
-    kind("CT", 20, image::ct),
-    kind("DX", 1, image::dx),
-    kind("US", 2, image::us),
-    kind("ECG", 1, waveform::ecg),
-    kind("XA", 1, image::xa),
-    kind("HD", 1, waveform::hd),
+#[rustfmt::skip]
+pub const KINDS: [Kind; 22] = [
+    kind("CT", "Computed tomography", 20, xray::ct, Some(report::ct_dose)),
+    kind("MR", "Magnetic resonance", 20, scan::mr, None),
+    kind("CR", "Computed radiography", 1, xray::cr, None),
+    kind("DX", "Digital radiography", 1, xray::dx, DOSE),
+    kind("MG", "Mammography", 4, xray::mg, DOSE),
+    kind("IO", "Intra-oral radiography", 1, xray::io, None),
+    kind("PX", "Panoramic X-ray", 1, xray::px, None),
+    kind("RF", "Radiofluoroscopy", 1, xray::rf, DOSE),
+    kind("XA", "X-ray angiography", 1, xray::xa, DOSE),
+    kind("US", "Ultrasound", 2, scan::us, Some(report::echo)),
+    kind("IVUS", "Intravascular ultrasound", 1, scan::ivus, None),
+    kind("ECG", "Electrocardiography", 1, waveform::ecg, PDF),
+    kind("EPS", "Cardiac electrophysiology", 1, waveform::eps, None),
+    kind("HD", "Hemodynamics", 1, waveform::hd, None),
+    kind("NM", "Nuclear medicine", 1, scan::nm, None),
+    kind("PT", "Positron emission tomography", 20, scan::pt, None),
+    kind("ES", "Endoscopy", 1, photo::es, None),
+    kind("XC", "Photography", 1, photo::xc, None),
+    kind("OP", "Ophthalmic photography", 2, photo::op, None),
+    kind("OPT", "Ophthalmic tomography", 2, photo::opt, PDF),
+    OTHER,
+    kind("DOC", "Documents (PDF)", 1, document::pdf, None),
 ];
 
-const OTHER: Kind = kind("OT", 1, image::secondary_capture);
+const OTHER: Kind = kind("OT", "Secondary capture", 1, image::secondary_capture, None);
 
-/// The kind for a modality code. Secondary captures for those not made yet.
-pub(crate) fn kind_of(code: &str) -> &'static Kind {
+/// The kind for a modality code. Secondary captures for those that are not a kind of their own.
+pub fn kind_of(code: &str) -> &'static Kind {
     KINDS.iter().find(|k| k.code == code).unwrap_or(&OTHER)
 }
 
-/// Waveform storage classes: 1.2.840.10008.5.1.4.1.1.9.*
-pub(crate) fn is_waveform(sop_class: &str) -> bool {
-    sop_class.starts_with("1.2.840.10008.5.1.4.1.1.9.")
+/// Waveforms, presentation states, structured reports and documents are not images.
+pub(crate) fn is_image(sop_class: &str) -> bool {
+    let class = sop_class.strip_prefix("1.2.840.10008.5.1.4.1.1.");
+    !class.is_some_and(|class| {
+        ["9.", "11.", "88.", "104."]
+            .iter()
+            .any(|group| class.starts_with(group))
+    })
 }
 
 /// An item that names something by its code.
@@ -59,11 +108,67 @@ pub(crate) fn code(value: &str, scheme: &str, meaning: &str) -> Dataset {
     ])
 }
 
+/// What the newer kinds of objects want to know of the device.
+fn equipment() -> Elements {
+    let version = env!("CARGO_PKG_VERSION");
+    vec![
+        text(tags::MANUFACTURER_MODEL_NAME, VR::LO, "modality-emulator"),
+        text(tags::DEVICE_SERIAL_NUMBER, VR::LO, SIMULATED),
+        text(tags::SOFTWARE_VERSIONS, VR::LO, version),
+    ]
+}
+
+fn acquired(exam: &Exam) -> DataElement<Dataset> {
+    let moment = format!("{}{}", exam.date, exam.time);
+    text(tags::ACQUISITION_DATE_TIME, VR::DT, &moment)
+}
+
+/// The clock that the times of an object were read from: that of this computer, by itself.
+fn clock() -> Elements {
+    vec![
+        text(
+            tags::SYNCHRONIZATION_FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            &new_uid(),
+        ),
+        text(tags::SYNCHRONIZATION_TRIGGER, VR::CS, "NO TRIGGER"),
+        text(tags::ACQUISITION_TIME_SYNCHRONIZED, VR::CS, "N"),
+    ]
+}
+
 /// Object `number`, counted from 1, of an exam.
 pub(crate) fn object(exam: &Exam, number: usize, sop_instance: &str) -> Dataset {
     let mut object = common(exam, number, sop_instance);
-    for element in (kind_of(&exam.modality()).make)(exam, number) {
+    let code = exam.modality();
+    for element in (kind_of(&code).make)(exam, number) {
         object.put(element);
+    }
+    if let Some(event) = xray::irradiation_event(exam, &code, number, sop_instance) {
+        object.put(text(tags::IRRADIATION_EVENT_UID, VR::UI, &event));
+    }
+    object
+}
+
+/// What `make` says about an exam, in a series of its own.
+pub(crate) fn report(exam: &Exam, make: Report, series: &str, sop_instance: &str) -> Dataset {
+    let mut object = common(exam, 1, sop_instance);
+    let number = exam.series().len() + 1;
+    object.put(text(tags::SERIES_INSTANCE_UID, VR::UI, series));
+    object.put(text(tags::SERIES_NUMBER, VR::IS, &number.to_string()));
+    for element in make(exam) {
+        object.put(element);
+    }
+    if object.get(tags::VALUE_TYPE).is_some() {
+        // a structured report refers to the request and the step in its own way
+        for tag in [
+            tags::REQUEST_ATTRIBUTES_SEQUENCE,
+            tags::PERFORMED_PROCEDURE_STEP_START_DATE,
+            tags::PERFORMED_PROCEDURE_STEP_START_TIME,
+            tags::PERFORMED_PROCEDURE_STEP_ID,
+            tags::PERFORMED_PROCEDURE_STEP_DESCRIPTION,
+        ] {
+            object.remove_element(tag);
+        }
     }
     object
 }

@@ -16,7 +16,16 @@ docker run --rm --network none -v "$PWD/target/tmp:/t:ro" modemu-dciodvfy bash -
         : >/tmp/report
         while read -r file; do
             files=$((files + 1))
-            dciodvfy "$file" >/tmp/one 2>&1 || failed=1
+            dciodvfy "$file" >/tmp/one 2>&1 || true # it also fails for the errors that are excused
+            if [ "$exam" = /t/usual-OPT ]; then
+                # It asks for these three with the values 0, 1 and 1, as PS3.3 C.8.17.7 does, and
+                # then refuses them in an image that is not split into several objects.
+                # Only these messages: other values or none still fail.
+                present="Error - Attribute present when condition unsatisfied (which may not be present otherwise) Type 1C Conditional Element"
+                sed -i -e "s/^$present=<ConcatenationFrameOffsetNumber> Module=<MultiFrameFunctionalGroupsCommon>\$/Excused: &/" \
+                    -e "s/^$present=<InConcatenationNumber> Module=<MultiFrameFunctionalGroupsCommon>\$/Excused: &/" \
+                    -e "s/^Error - Cannot be less than or equal to one since then not a Concatenation - attribute <InConcatenationTotalNumber>\$/Excused: &/" /tmp/one
+            fi
             if grep -q "^Error" /tmp/one || ! [ -s /tmp/one ]; then failed=1; fi
             cat /tmp/one >>/tmp/report
         done < <(find "$exam" -name "*.dcm" ! -name worklist.dcm)

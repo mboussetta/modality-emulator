@@ -4,7 +4,7 @@
 use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::{tags, uids};
 
-use super::{Elements, code};
+use super::{Elements, acquired, code};
 use crate::dimse::Dataset;
 use crate::mpps::{SIMULATED, sequence, text};
 use crate::workflow::Exam;
@@ -67,6 +67,7 @@ fn heart_beat(heights: [f32; 5]) -> impl Fn(f32) -> f32 {
 
 const LEAD_I: [f32; 5] = [80.0, -50.0, 650.0, -100.0, 180.0];
 const LEAD_II: [f32; 5] = [150.0, -80.0, 1000.0, -150.0, 250.0];
+const LEAD_V1: [f32; 5] = [60.0, 0.0, 200.0, -900.0, -100.0];
 
 /// Aortic pressure in mmHg: 120 over 80.
 fn aorta(time: f32) -> f32 {
@@ -150,11 +151,7 @@ fn waveform(
     ]);
     vec![
         text(tags::SOP_CLASS_UID, VR::UI, sop_class),
-        text(
-            tags::ACQUISITION_DATE_TIME,
-            VR::DT,
-            &format!("{}{}", exam.date, exam.time),
-        ),
+        acquired(exam),
         DataElement::empty(tags::ACQUISITION_CONTEXT_SEQUENCE, VR::SQ),
         sequence(tags::WAVEFORM_SEQUENCE, vec![group]),
         sequence(tags::WAVEFORM_ANNOTATION_SEQUENCE, vec![note]),
@@ -191,7 +188,7 @@ pub(super) fn ecg(exam: &Exam, _: usize) -> Elements {
             "aVF, augmented voltage, foot",
             limb(-0.5, 1.0),
         ),
-        ("2:3", "V1", "Lead V1", [60.0, 0.0, 200.0, -900.0, -100.0]),
+        ("2:3", "V1", "Lead V1", LEAD_V1),
         ("2:4", "V2", "Lead V2", [80.0, 0.0, 400.0, -1200.0, 350.0]),
         ("2:5", "V3", "Lead V3", [80.0, 0.0, 700.0, -800.0, 400.0]),
         ("2:6", "V4", "Lead V4", [80.0, -60.0, 1200.0, -400.0, 400.0]),
@@ -237,4 +234,54 @@ pub(super) fn hd(exam: &Exam, _: usize) -> Elements {
     let mut object = waveform(exam, class, "PRESSURES", FREQUENCY, channels);
     object.push(DataElement::empty(tags::LATERALITY, VR::CS));
     object
+}
+
+/// Ten seconds of a study of the heart's own wiring: two leads on the skin, and four catheters
+/// that see the beat pass from the right atrium to the right ventricle.
+pub(super) fn eps(exam: &Exam, _: usize) -> Elements {
+    const FREQUENCY: usize = 1000;
+    let skin = |value, label, meaning, heights| Channel {
+        label,
+        source: (value, "MDC", meaning),
+        unit: MICROVOLT,
+        samples: sample(FREQUENCY, heart_beat(heights)),
+    };
+    // sharp spikes: when each comes in seconds, and how high it is
+    let catheter = |value, label, meaning, spikes: &[(f32, f32)]| Channel {
+        label,
+        source: (value, "SCT", meaning),
+        unit: MICROVOLT,
+        samples: sample(FREQUENCY, |time| {
+            let spike = |&(at, height): &(f32, f32)| {
+                let phase = (time - at) / 0.004;
+                height * phase * (-phase * phase / 2.0).exp()
+            };
+            spikes.iter().map(spike).sum()
+        }),
+    };
+    let channels = vec![
+        skin("2:2", "II", "Lead II", LEAD_II),
+        skin("2:3", "V1", "Lead V1", LEAD_V1),
+        catheter("128591008", "HRA", "High right atrium", &[(0.13, 1500.0)]),
+        catheter(
+            "345000",
+            "HIS",
+            "Atrioventricular bundle",
+            &[(0.16, 600.0), (0.2, 400.0), (0.26, 900.0)],
+        ),
+        catheter(
+            "90219004",
+            "CS",
+            "Coronary sinus",
+            &[(0.19, 1200.0), (0.29, 500.0)],
+        ),
+        catheter(
+            "128565007",
+            "RVA",
+            "Apex of right ventricle",
+            &[(0.255, 2500.0)],
+        ),
+    ];
+    let class = uids::CARDIAC_ELECTROPHYSIOLOGY_WAVEFORM_STORAGE;
+    waveform(exam, class, "INTRACARDIAC", FREQUENCY, channels)
 }
