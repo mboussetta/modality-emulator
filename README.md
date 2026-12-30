@@ -9,14 +9,15 @@ images to a production system.
 
 ## Status
 
-Phases 0 and 1 are complete; phase 2 is next. The DICOM messaging works and is tested against DCMTK, but
-only as a library: the application itself is still an empty window.
+Phases 0 to 2 are complete; phase 3 is next. The command-line program runs a full exam (worklist, MPPS,
+storage, storage commitment) and is tested against DCMTK and dcm4chee. Its images are plain
+secondary captures for now, and the application itself is still an empty window.
 
 | Phase | Scope | Done |
 |---|---|---|
 | 0 | Project setup | 6 of 6 |
 | 1 | DICOM messaging | 5 of 5 |
-| 2 | Exam workflow | 0 of 7 |
+| 2 | Exam workflow | 7 of 7 |
 | 3 | User interface, first modalities | 0 of 12 |
 | 4 | All modalities | 0 of 14 |
 | 5 | Further services | 0 of 4 |
@@ -30,12 +31,53 @@ Needs Rust 1.95 or later.
 ```sh
 cargo run               # start the application
 cargo test              # run the tests
-cargo test -- --include-ignored   # also exchange images with DCMTK (needs it in /usr/bin)
+cargo test -- --include-ignored   # also exchange messages with DCMTK (needs it in /usr/bin)
+tests/dcm4chee/run.sh   # full exams against a dcm4chee in Docker; "run.sh down" removes it
 cargo build --release   # optimised build, in target/release/
 ```
 
-GitLab CI checks every push and builds the Linux binary and the Windows `.exe`. Download them from
-the job artifacts.
+GitLab CI checks every push and builds both programs for Linux and Windows. Download them from the
+job artifacts. The dcm4chee test is not part of CI: run it by hand before a release.
+
+## Command line
+
+`modality-emulator-cli` runs one exam and exits, for automated tests:
+
+```sh
+modality-emulator-cli exam --station CT1 --worklist RIS@192.0.2.10:11112 --mpps RIS@192.0.2.10:11112 \
+    --store PACS@192.0.2.20:11112 --commit PACS@192.0.2.20:11112 --listen 11113 \
+    --accession A1234 --images 3
+```
+
+**Use it with test systems only.** It takes the first worklist exam that matches, whoever the
+patient is, changes the state of that order and adds simulated images to that patient. Choose the
+exam with `--accession`, `--modality` or `--date`.
+
+It starts the exam, makes the images, sends them, completes the exam and waits for the archive to
+commit to keeping them. If the images cannot be stored, the exam is still completed, so that the
+order does not stay in progress, but the exit code is 1.
+
+- A peer is written `AE@host:port`. Steps without a peer are left out.
+- `--station` is the emulator's AE title (default `MODALITY`). Only the exams scheduled for it are
+  taken, unless you add `--any-station`.
+- `--discontinue` stops the exam instead of completing it.
+- For `--commit`, the archive must know the station's AE title, address and `--listen` port, unless it
+  answers on the same association.
+
+Three more commands do a single step:
+
+```sh
+modality-emulator-cli echo PACS@192.0.2.20:11112 --station CT1
+modality-emulator-cli worklist RIS@192.0.2.10:11112 --station CT1
+modality-emulator-cli store PACS@192.0.2.20:11112 image.dcm --station CT1    # sends files as they are
+```
+
+`--help` lists every option. The exit code is 0 for success, 1 for a failure and 2 for wrong
+arguments. The output has states, UIDs, accession numbers and your file paths, but never a patient's
+name, ID or birth date. Exams are kept in `exams/`, **with the patient data of the worklist**.
+
+Names in ISO 2022 (a data set that switches character sets) are refused. UTF-8, Latin and Arabic
+sets work.
 
 ## Roadmap
 
@@ -60,13 +102,13 @@ A box is ticked only once the task has been verified, not when its code is writt
 
 ### Phase 2: Exam workflow
 
-- [ ] Modality Worklist query (C-FIND)
-- [ ] Names with accents and in Arabic survive from worklist to image
-- [ ] MPPS: in progress, completed, discontinued (N-CREATE, N-SET)
-- [ ] Storage Commitment, with the reply on the same or a new association
-- [ ] Exam state machine, with exams saved to disk
-- [ ] Command-line program for automated tests, sharing the application's code
-- [ ] Full exam passes against dcm4chee
+- [x] Modality Worklist query (C-FIND)
+- [x] Names with accents and in Arabic survive from worklist to image
+- [x] MPPS: in progress, completed, discontinued (N-CREATE, N-SET)
+- [x] Storage Commitment, with the reply on the same or a new association
+- [x] Exam state machine, with exams saved to disk
+- [x] Command-line program for automated tests, sharing the application's code
+- [x] Full exam passes against dcm4chee
 
 ### Phase 3: User interface, first modalities
 

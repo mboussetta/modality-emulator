@@ -164,7 +164,8 @@ fn the_listener_survives_garbage_and_serves_the_next_peer() {
 }
 
 /// A small object is two short writes. Nagle's algorithm holds the second one back until the peer
-/// acknowledges the first, which it delays by about 40 ms: 4 s in all here.
+/// acknowledges the first, which it delays by about 40 ms: 4 s in all here, every time. A busy disk
+/// can take as long, but not every time.
 #[test]
 fn small_objects_are_sent_without_a_network_stall() {
     let (from, to) = (dir("fast-from"), dir("fast-to"));
@@ -173,11 +174,14 @@ fn small_objects_are_sent_without_a_network_stall() {
     small.remove_element(tags::PIXEL_DATA);
     let file = from.join("small.dcm");
     small.write_to_file(&file).unwrap();
-    let start = Instant::now();
-    let results = scu::store("PACS", &peer("CT1", listener.port()), &vec![file; 100]).unwrap();
-    let elapsed = start.elapsed();
-    assert!(results.iter().all(|r| matches!(r, Ok(0))), "{results:?}");
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    let files = vec![file; 100];
+    let fast = (0..5).any(|_| {
+        let start = Instant::now();
+        let results = scu::store("PACS", &peer("CT1", listener.port()), &files).unwrap();
+        assert!(results.iter().all(|r| matches!(r, Ok(0))), "{results:?}");
+        start.elapsed() < Duration::from_secs(2)
+    });
+    assert!(fast);
 }
 
 #[test]

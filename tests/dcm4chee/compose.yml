@@ -1,0 +1,33 @@
+# A throwaway dcm4chee archive for tests/dcm4chee/run.sh. Reachable from this machine only, and
+# nothing is kept: all data is inside the containers.
+name: modality-emulator-dcm4chee
+services:
+  ldap:
+    image: dcm4che/slapd-dcm4chee:2.6.15-36.0
+    environment:
+      # a folder the archive may write to: /storage does not exist in its image
+      STORAGE_DIR: /opt/wildfly/standalone/storage/fs1
+  db:
+    image: dcm4che/postgres-dcm4chee:17.11-36
+    environment:
+      POSTGRES_DB: pacsdb
+      POSTGRES_USER: pacs
+      POSTGRES_PASSWORD: pacs
+  arc:
+    image: dcm4che/dcm4chee-arc-psql:5.36.0
+    depends_on: [ldap, db]
+    environment:
+      POSTGRES_DB: pacsdb
+      POSTGRES_USER: pacs
+      POSTGRES_PASSWORD: pacs
+      WILDFLY_WAIT_FOR: ldap:389 db:5432
+      JAVA_OPTS: -Xms128m -Xmx768m -XX:MaxMetaspaceSize=384m -Djava.net.preferIPv4Stack=true
+    ports:
+      - 127.0.0.1:21080:8080
+  # The emulator runs here, in the archive's network: the archive calls it back with the storage
+  # commitment result, and a firewall usually stops containers from reaching the host.
+  station:
+    image: debian:trixie-slim
+    init: true
+    command: sleep infinity
+    volumes: [../../target:/target]

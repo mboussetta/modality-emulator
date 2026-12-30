@@ -4,19 +4,32 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::net::TcpStream;
 use std::path::Path;
+use std::sync::mpsc::Sender;
+use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use dicom_core::value::DataSetSequence;
+use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::{FileMetaTable, open_file};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
 
-use crate::dimse::{Connection, Operation, request, u16_of};
+use crate::dimse::{
+    Connection, Dataset, Operation, UNCOMPRESSED, association_error, decode_data, encode_data,
+    request, response, u16_of,
+};
+use crate::scp::{Event, commitment};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to keep an association open for the result of a storage commitment request.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ITEMS: usize = 10_000;
+/// Longest worklist answer in all, in bytes.
+const MAX_ANSWERS: usize = 16 * 1024 * 1024;
 /// Presentation context IDs are the odd numbers of one byte.
 const MAX_CONTEXTS: usize = 128;
 
@@ -49,6 +62,7 @@ fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Client>
     }
     let mut association = options
         .establish((peer.host.as_str(), peer.port))
+        .map_err(association_error)
         .with_context(|| {
             format!(
                 "no association with {} at {}:{}",
@@ -60,14 +74,22 @@ fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Client>
     Ok(Connection::new(association))
 }
 
+/// An association for one service: its connection, presentation context and transfer syntax.
+pub(crate) type Link = (Client, u8, String);
+
+/// Connects for one service. Gives the presentation context and its transfer syntax too.
+fn connect_for(calling: &str, peer: &Peer, sop_class: &str) -> Result<Link> {
+    let syntaxes = UNCOMPRESSED.map(str::to_owned).to_vec();
+    let connection = connect(calling, peer, &[(sop_class.to_owned(), syntaxes)])?;
+    let context = connection.association.presentation_contexts().first();
+    let context = context.context("the peer does not offer this service")?;
+    let (id, transfer_syntax) = (context.id, context.transfer_syntax.clone());
+    Ok((connection, id, transfer_syntax))
+}
+
 /// C-ECHO: checks that the peer answers.
 pub fn echo(calling: &str, peer: &Peer) -> Result<()> {
-    let proposal = (
-        uids::VERIFICATION.to_owned(),
-        vec![uids::IMPLICIT_VR_LITTLE_ENDIAN.to_owned()],
-    );
-    let mut connection = connect(calling, peer, &[proposal])?;
-    let context_id = connection.association.presentation_contexts()[0].id;
+    let (mut connection, context_id, _) = connect_for(calling, peer, uids::VERIFICATION)?;
     let id = connection.next_message_id();
     let command = request(Operation::CEcho, id, uids::VERIFICATION, None);
     let answer = connection.call(context_id, &command, None)?;
@@ -76,6 +98,217 @@ pub fn echo(calling: &str, peer: &Peer) -> Result<()> {
     let status = u16_of(&answer.command, tags::STATUS)?;
     ensure!(status == 0, "the peer answered with status {status:04X}H");
     Ok(())
+}
+
+/// Which exams to ask the RIS for. `None` means any.
+#[derive(Debug, Default, Clone)]
+pub struct Query {
+    pub station: Option<String>,
+    pub modality: Option<String>,
+    /// `YYYYMMDD`, or a range such as `20270101-20270131`.
+    pub date: Option<String>,
+    pub accession: Option<String>,
+}
+
+impl Query {
+    /// The identifier: what must match, and empty elements for what should be returned.
+    fn keys(&self) -> Dataset {
+        let key = |tag, vr, value: &Option<String>| {
+            DataElement::new(
+                tag,
+                vr,
+                PrimitiveValue::from(value.as_deref().unwrap_or("")),
+            )
+        };
+        let step = Dataset::from_element_iter(
+            [
+                key(tags::MODALITY, VR::CS, &self.modality),
+                key(tags::SCHEDULED_STATION_AE_TITLE, VR::AE, &self.station),
+                key(
+                    tags::SCHEDULED_PROCEDURE_STEP_START_DATE,
+                    VR::DA,
+                    &self.date,
+                ),
+            ]
+            .into_iter()
+            .chain(
+                [
+                    (tags::SCHEDULED_PROCEDURE_STEP_START_TIME, VR::TM),
+                    (tags::SCHEDULED_PERFORMING_PHYSICIAN_NAME, VR::PN),
+                    (tags::SCHEDULED_PROCEDURE_STEP_DESCRIPTION, VR::LO),
+                    (tags::SCHEDULED_PROTOCOL_CODE_SEQUENCE, VR::SQ),
+                    (tags::SCHEDULED_PROCEDURE_STEP_ID, VR::SH),
+                    (tags::SCHEDULED_STATION_NAME, VR::SH),
+                    (tags::SCHEDULED_PROCEDURE_STEP_LOCATION, VR::SH),
+                ]
+                .map(|(tag, vr)| DataElement::empty(tag, vr)),
+            ),
+        );
+        let mut keys = Dataset::from_element_iter(
+            [
+                (tags::REFERRING_PHYSICIAN_NAME, VR::PN),
+                (tags::REFERENCED_STUDY_SEQUENCE, VR::SQ),
+                (tags::REFERENCED_PATIENT_SEQUENCE, VR::SQ),
+                (tags::PATIENT_NAME, VR::PN),
+                (tags::PATIENT_ID, VR::LO),
+                (tags::ISSUER_OF_PATIENT_ID, VR::LO),
+                (tags::PATIENT_BIRTH_DATE, VR::DA),
+                (tags::PATIENT_SEX, VR::CS),
+                (tags::PATIENT_SIZE, VR::DS),
+                (tags::PATIENT_WEIGHT, VR::DS),
+                (tags::MEDICAL_ALERTS, VR::LO),
+                (tags::ALLERGIES, VR::LO),
+                (tags::PREGNANCY_STATUS, VR::US),
+                (tags::STUDY_INSTANCE_UID, VR::UI),
+                (tags::REQUESTING_PHYSICIAN, VR::PN),
+                (tags::REQUESTED_PROCEDURE_DESCRIPTION, VR::LO),
+                (tags::REQUESTED_PROCEDURE_CODE_SEQUENCE, VR::SQ),
+                (tags::REQUESTED_PROCEDURE_ID, VR::SH),
+                (tags::REQUESTED_PROCEDURE_PRIORITY, VR::SH),
+            ]
+            .map(|(tag, vr)| DataElement::empty(tag, vr)),
+        );
+        keys.put(key(tags::ACCESSION_NUMBER, VR::SH, &self.accession));
+        keys.put(DataElement::new(
+            tags::SCHEDULED_PROCEDURE_STEP_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![step]),
+        ));
+        keys
+    }
+}
+
+/// Modality Worklist: the scheduled exams that match.
+pub fn worklist(calling: &str, peer: &Peer, query: &Query) -> Result<Vec<Dataset>> {
+    let class = uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND;
+    let (mut connection, context_id, syntax) = connect_for(calling, peer, class)?;
+    let command = request(Operation::CFind, connection.next_message_id(), class, None);
+    let keys = encode_data(&query.keys(), &syntax)?;
+    connection.send(context_id, &command, Some(&keys))?;
+    let (mut items, mut size) = (Vec::new(), 0);
+    loop {
+        let answer = connection.answer_to(&command)?;
+        match u16_of(&answer.command, tags::STATUS)? {
+            0xFF00 | 0xFF01 => {
+                ensure!(items.len() < MAX_ITEMS, "more than {MAX_ITEMS} exams match");
+                let data = answer
+                    .data
+                    .context("the peer sent an empty worklist item")?;
+                size += data.len();
+                ensure!(size <= MAX_ANSWERS, "the worklist is too large");
+                items.push(decode_data(&data, &syntax)?);
+            }
+            0 => break,
+            status => bail!("the worklist query failed with status {status:04X}H"),
+        }
+    }
+    let _ = connection.association.release();
+    Ok(items)
+}
+
+/// The answer to a message about a procedure step. An error instead means that there is no answer,
+/// so the peer may have done what it was told.
+pub(crate) struct Verdict {
+    pub status: u16,
+    /// Says more about some failures; 0 if there is none.
+    pub error_id: u16,
+}
+
+impl Verdict {
+    pub fn is_success(&self) -> bool {
+        // the last two come with a remark about an attribute
+        matches!(self.status, 0 | 0x0107 | 0x0116)
+    }
+}
+
+pub(crate) fn connect_for_steps(calling: &str, peer: &Peer) -> Result<Link> {
+    connect_for(calling, peer, uids::MODALITY_PERFORMED_PROCEDURE_STEP)
+}
+
+/// Sends one N-CREATE or N-SET about a performed procedure step.
+pub(crate) fn procedure_step(
+    (mut connection, context_id, syntax): Link,
+    operation: Operation,
+    sop_instance: &str,
+    data: &Dataset,
+) -> Result<Verdict> {
+    let class = uids::MODALITY_PERFORMED_PROCEDURE_STEP;
+    let id = connection.next_message_id();
+    let command = request(operation, id, class, Some(sop_instance));
+    let answer = connection.call(context_id, &command, Some(&encode_data(data, &syntax)?))?;
+    let _ = connection.association.release();
+    Ok(Verdict {
+        status: u16_of(&answer.command, tags::STATUS)?,
+        error_id: u16_of(&answer.command, tags::ERROR_ID).unwrap_or(0),
+    })
+}
+
+/// Asks the archive to take charge of objects, given as SOP class and instance UIDs. The result
+/// comes later: through `events` if the archive uses this association, or else through the
+/// listener, if the archive makes a new one.
+pub(crate) fn request_commitment(
+    calling: &str,
+    peer: &Peer,
+    transaction: &str,
+    objects: &[(&str, &str)],
+    events: &Sender<Event>,
+) -> Result<()> {
+    let class = uids::STORAGE_COMMITMENT_PUSH_MODEL;
+    let (mut connection, context_id, syntax) = connect_for(calling, peer, class)?;
+    let mut command = request(
+        Operation::NAction,
+        connection.next_message_id(),
+        class,
+        Some(uids::STORAGE_COMMITMENT_PUSH_MODEL_INSTANCE),
+    );
+    command.put(DataElement::new(
+        tags::ACTION_TYPE_ID,
+        VR::US,
+        PrimitiveValue::from(1_u16),
+    ));
+    let uid = |tag, value: &str| DataElement::new(tag, VR::UI, PrimitiveValue::from(value));
+    let objects: Vec<Dataset> = objects.iter().map(|o| reference(o.0, o.1)).collect();
+    let data = Dataset::from_element_iter([
+        uid(tags::TRANSACTION_UID, transaction),
+        DataElement::new(
+            tags::REFERENCED_SOP_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(objects),
+        ),
+    ]);
+    let answer = connection.call(context_id, &command, Some(&encode_data(&data, &syntax)?))?;
+    let status = u16_of(&answer.command, tags::STATUS)?;
+    ensure!(
+        status == 0,
+        "the peer refused the storage commitment request with status {status:04X}H"
+    );
+    // Not longer: some archives wait for the release before they call back.
+    connection
+        .association
+        .inner_stream()
+        .set_read_timeout(Some(REPORT_TIMEOUT))?;
+    let (events, from) = (events.clone(), peer.ae_title.clone());
+    thread::spawn(move || {
+        if let Ok(Some(report)) = connection.receive() {
+            let (status, event) = commitment(&report, Some(&syntax), &from);
+            if let Ok(answer) = response(&report.command, status) {
+                let _ = connection.send(report.context_id, &answer, None);
+            }
+            // after the answer: whoever waits for this result may exit on it
+            let _ = events.send(event);
+        }
+        let _ = connection.association.release();
+    });
+    Ok(())
+}
+
+/// A reference to an object, as an item of the sequences that list objects.
+pub(crate) fn reference(sop_class: &str, sop_instance: &str) -> Dataset {
+    let uid = |tag, value: &str| DataElement::new(tag, VR::UI, PrimitiveValue::from(value));
+    Dataset::from_element_iter([
+        uid(tags::REFERENCED_SOP_CLASS_UID, sop_class),
+        uid(tags::REFERENCED_SOP_INSTANCE_UID, sop_instance),
+    ])
 }
 
 /// What has to be known about a file before connecting.
@@ -202,4 +435,9 @@ pub fn store<P: AsRef<Path>>(calling: &str, peer: &Peer, files: &[P]) -> Result<
         let _ = connection.association.release();
     }
     Ok(results)
+}
+
+/// Whether a C-STORE status means that the peer has the object, perhaps with a warning.
+pub fn is_stored(status: u16) -> bool {
+    status == 0 || status >> 12 == 0xB
 }

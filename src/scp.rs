@@ -10,19 +10,24 @@ use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::FileMetaTableBuilder;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::Pdu;
-use dicom_ul::association::server::{AccessControl, ServerAssociation, ServerAssociationOptions};
-use dicom_ul::association::{Association, Error};
+use dicom_ul::association::Association;
+use dicom_ul::association::server::{
+    AccessControl, Negotiation, ServerAssociation, ServerAssociationOptions,
+};
 use dicom_ul::pdu::{
     AssociationRJServiceUserReason, PresentationContextNegotiated, PresentationContextResultReason,
-    UserIdentity,
+    RequestorRoles, UserIdentity,
 };
 
-use crate::dimse::{Connection, Message, Operation, RESPONSE, command_field, response, uid_of};
+use crate::dimse::{
+    Connection, Message, Operation, RESPONSE, association_error, command_field, decode_data,
+    response, u16_of, uid_of,
+};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // ponytail: the timeout is per read, so a hostile peer that trickles bytes keeps its place.
@@ -31,6 +36,7 @@ const MAX_CONNECTIONS: usize = 16;
 const C_CANCEL: u16 = 0x0FFF;
 
 const SUCCESS: u16 = 0x0000;
+const PROCESSING_FAILURE: u16 = 0x0110;
 const INVALID_INSTANCE: u16 = 0x0117;
 const CLASS_NOT_SUPPORTED: u16 = 0x0122;
 const UNRECOGNIZED_OPERATION: u16 = 0x0211;
@@ -47,6 +53,15 @@ pub enum Event {
         from: String,
         sop_instance: String,
         path: PathBuf,
+    },
+    /// The answer to a storage commitment request, by transaction UID.
+    Commitment {
+        from: String,
+        transaction: String,
+        /// SOP instance UIDs that the archive has taken charge of.
+        committed: Vec<String>,
+        /// Those it has not, with the DICOM failure reason.
+        failed: Vec<(String, u16)>,
     },
     Failed {
         /// AE title of the peer, once it is known.
@@ -186,6 +201,11 @@ const STORAGE_CLASSES: &[&str] = &[
     "501.4", "501.5", "501.6", "601.1", "601.2", "601.3", "601.4", "601.5",
 ];
 
+fn is_storage(sop_class: &str) -> bool {
+    let class = sop_class.strip_prefix(STORAGE_PREFIX);
+    class.is_some_and(|class| STORAGE_CLASSES.contains(&class))
+}
+
 fn serve(
     stream: TcpStream,
     ae_titles: &[String],
@@ -198,6 +218,8 @@ fn serve(
         .ae_access_control(Stations(ae_titles))
         .read_timeout(IDLE_TIMEOUT)
         .write_timeout(IDLE_TIMEOUT)
+        .with_negotiation(CommitmentProvider)
+        .with_abstract_syntax(uids::STORAGE_COMMITMENT_PUSH_MODEL)
         .with_abstract_syntax(uids::VERIFICATION);
     for class in STORAGE_CLASSES {
         options = options.with_abstract_syntax(format!("{STORAGE_PREFIX}{class}"));
@@ -206,13 +228,7 @@ fn serve(
     for syntax in TransferSyntaxRegistry.iter() {
         options = options.with_transfer_syntax(syntax.uid());
     }
-    let association = options.establish(stream).map_err(|error| match error {
-        // the library's text for these repeats everything the peer sent
-        Error::UnexpectedPdu { .. } | Error::UnknownPdu { .. } => {
-            anyhow!("the peer did not start with an association request")
-        }
-        error => anyhow!(error).context("no association"),
-    })?;
+    let association = options.establish(stream).map_err(association_error)?;
     let peer: String = association.peer_ae_title().trim().to_owned();
     let peer = peer.replace(char::is_control, "?"); // it goes into logs
     *from = Some(peer.clone());
@@ -236,9 +252,16 @@ fn answer(
         if field & RESPONSE != 0 || field == C_CANCEL {
             continue; // these get no answer
         }
+        let contexts = connection.association.presentation_contexts();
+        let context = contexts.iter().find(|c| {
+            c.id == message.context_id && c.reason == PresentationContextResultReason::Acceptance
+        });
         let (status, event) = match Operation::from_field(field) {
             Some(Operation::CEcho) => (SUCCESS, Event::Echo { from: peer.into() }),
-            Some(Operation::CStore) => keep(connection, &message, peer, dir),
+            Some(Operation::CStore) => keep(&message, context, peer, dir),
+            Some(Operation::NEventReport) => {
+                commitment(&message, context.map(|c| c.transfer_syntax.as_str()), peer)
+            }
             _ => (
                 UNRECOGNIZED_OPERATION,
                 Event::Failed {
@@ -247,13 +270,17 @@ fn answer(
                 },
             ),
         };
-        // before the answer: an object is there even if the peer never hears of it
-        let _ = events.send(event);
-        connection.send(
-            message.context_id,
-            &response(&message.command, status)?,
-            None,
-        )?;
+        let answer = response(&message.command, status)?;
+        if matches!(event, Event::Commitment { .. }) {
+            // after the answer: whoever waits for this result may exit on it
+            let sent = connection.send(message.context_id, &answer, None);
+            let _ = events.send(event);
+            sent?;
+        } else {
+            // before the answer: an object is there even if the peer never hears of it
+            let _ = events.send(event);
+            connection.send(message.context_id, &answer, None)?;
+        }
     }
     connection
         .association
@@ -263,18 +290,11 @@ fn answer(
 
 /// Stores the object of a C-STORE request. Gives the status to answer.
 fn keep(
-    connection: &Connection<ServerAssociation<TcpStream>, TcpStream>,
     message: &Message,
+    context: Option<&PresentationContextNegotiated>,
     peer: &str,
     dir: &Path,
 ) -> (u16, Event) {
-    let context = connection
-        .association
-        .presentation_contexts()
-        .iter()
-        .find(|c| {
-            c.id == message.context_id && c.reason == PresentationContextResultReason::Acceptance
-        });
     match write_file(message, context, peer, dir) {
         Ok((sop_instance, path)) => (
             SUCCESS,
@@ -294,7 +314,57 @@ fn keep(
     }
 }
 
-fn is_uid(uid: &str) -> bool {
+/// Lets an archive call back as the provider of storage commitment; some insist on being told so.
+/// Not as its user: the emulator does not provide the service.
+struct CommitmentProvider;
+
+impl Negotiation for CommitmentProvider {
+    fn negotiate_roles(&self, class: &str, _scu: bool, scp: bool) -> Option<RequestorRoles> {
+        (class == uids::STORAGE_COMMITMENT_PUSH_MODEL).then_some(RequestorRoles { scu: false, scp })
+    }
+}
+
+/// Reads an N-EVENT-REPORT of storage commitment. Gives the status to answer.
+pub(crate) fn commitment(
+    message: &Message,
+    transfer_syntax: Option<&str>,
+    peer: &str,
+) -> (u16, Event) {
+    let read = || -> Result<Event> {
+        let class = uid_of(&message.command, tags::AFFECTED_SOP_CLASS_UID)?;
+        ensure!(
+            class == uids::STORAGE_COMMITMENT_PUSH_MODEL,
+            "not about storage commitment"
+        );
+        let data = message.data.as_deref().context("no data set")?;
+        let syntax = transfer_syntax.context("a presentation context that was refused")?;
+        let data = decode_data(data, syntax)?;
+        let objects = |tag| data.get(tag).and_then(|e| e.items()).unwrap_or_default();
+        let instance = |object| uid_of(object, tags::REFERENCED_SOP_INSTANCE_UID);
+        Ok(Event::Commitment {
+            from: peer.into(),
+            transaction: uid_of(&data, tags::TRANSACTION_UID)?,
+            committed: objects(tags::REFERENCED_SOP_SEQUENCE)
+                .iter()
+                .map(instance)
+                .collect::<Result<_>>()?,
+            failed: objects(tags::FAILED_SOP_SEQUENCE)
+                .iter()
+                .map(|object| Ok((instance(object)?, u16_of(object, tags::FAILURE_REASON)?)))
+                .collect::<Result<_>>()?,
+        })
+    };
+    match read() {
+        Ok(event) => (SUCCESS, event),
+        Err(error) => {
+            let error = format!("event report refused: {error:#}");
+            let from = Some(peer.into());
+            (PROCESSING_FAILURE, Event::Failed { from, error })
+        }
+    }
+}
+
+pub(crate) fn is_uid(uid: &str) -> bool {
     (1..=64).contains(&uid.len()) && uid.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         // "." and ".." are directories
         && uid.bytes().any(|b| b.is_ascii_digit())
@@ -314,7 +384,7 @@ fn write_file(
         );
     };
     let sop_class = uid_of(&message.command, tags::AFFECTED_SOP_CLASS_UID).unwrap_or_default();
-    if sop_class != context.abstract_syntax || sop_class == uids::VERIFICATION {
+    if sop_class != context.abstract_syntax || !is_storage(&sop_class) {
         return refuse(CLASS_NOT_SUPPORTED, "not the SOP class that was negotiated");
     }
     let sop_instance =
@@ -361,15 +431,11 @@ mod tests {
 
     #[test]
     fn storage_classes_are_accepted_and_other_services_are_not() {
-        let accepted = |uid: &str| {
-            uid.strip_prefix(STORAGE_PREFIX)
-                .is_some_and(|class| STORAGE_CLASSES.contains(&class))
-        };
-        assert!(accepted(uids::CT_IMAGE_STORAGE));
-        assert!(accepted(uids::TWELVE_LEAD_ECG_WAVEFORM_STORAGE));
-        assert!(accepted(uids::X_RAY_RADIATION_DOSE_SR_STORAGE));
-        assert!(!accepted(uids::STORAGE_COMMITMENT_PUSH_MODEL));
-        assert!(!accepted(uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND));
+        assert!(is_storage(uids::CT_IMAGE_STORAGE));
+        assert!(is_storage(uids::TWELVE_LEAD_ECG_WAVEFORM_STORAGE));
+        assert!(is_storage(uids::X_RAY_RADIATION_DOSE_SR_STORAGE));
+        assert!(!is_storage(uids::STORAGE_COMMITMENT_PUSH_MODEL));
+        assert!(!is_storage(uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND));
     }
 
     #[test]

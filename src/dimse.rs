@@ -1,13 +1,17 @@
 //! DIMSE messages (DICOM PS3.7): building commands, and moving messages over an association.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::marker::PhantomData;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
-use dicom_dictionary_std::tags;
+use dicom_dictionary_std::{tags, uids};
+use dicom_encoding::transfer_syntax::{TransferSyntax, TransferSyntaxIndex};
 use dicom_object::InMemDicomObject;
+use dicom_parser::dataset::LazyDataToken;
+use dicom_parser::dataset::lazy_read::LazyDataSetReader;
+use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom_ul::Pdu;
 use dicom_ul::association::{CloseSocket, SyncAssociation};
@@ -23,7 +27,18 @@ pub const RESPONSE: u16 = 0x8000;
 
 /// Bytes around the data in a P-DATA PDU, counted in the peer's maximum length.
 const PDV_HEADER: u32 = 6;
+/// Requests to keep for later while waiting for an answer.
+const MAX_EARLY: usize = 16;
 const MAX_FRAGMENT: usize = 128 * 1024;
+/// Largest data set to decode. Small items take up to a hundred times more memory than bytes.
+const MAX_DATA: usize = 4 * 1024 * 1024;
+/// No data set in use nests nearly this far.
+const MAX_DEPTH: usize = 32;
+/// The transfer syntaxes for data sets that are not images.
+pub const UNCOMPRESSED: [&str; 2] = [
+    uids::EXPLICIT_VR_LITTLE_ENDIAN,
+    uids::IMPLICIT_VR_LITTLE_ENDIAN,
+];
 const MAX_COMMAND: usize = 64 * 1024;
 /// Keeps a faulty or hostile peer from filling the memory.
 // ponytail: objects are received in memory. Write them to disk as they come if larger ones matter.
@@ -140,6 +155,11 @@ pub fn response(request: &Dataset, status: u16) -> Result<Dataset> {
         u16_of(request, tags::MESSAGE_ID)?,
     ));
     command.put(us(tags::STATUS, status));
+    for tag in [tags::EVENT_TYPE_ID, tags::ACTION_TYPE_ID] {
+        if let Ok(id) = u16_of(request, tag) {
+            command.put(us(tag, id));
+        }
+    }
     Ok(command)
 }
 
@@ -191,8 +211,104 @@ fn decode_command(bytes: &[u8]) -> Result<Dataset> {
         );
         rest = &rest[8 + length..];
     }
-    Dataset::read_dataset_with_ts(bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased())
-        .context("unreadable command")
+    let syntax = &IMPLICIT_VR_LITTLE_ENDIAN.erased();
+    check_structure(bytes, syntax)?;
+    Dataset::read_dataset_with_ts(bytes, syntax).context("unreadable command")
+}
+
+/// Why there is no association, without repeating what the peer sent, as the library's text does.
+pub(crate) fn association_error(error: dicom_ul::association::Error) -> anyhow::Error {
+    use dicom_ul::association::Error;
+    use dicom_ul::pdu::ReadError;
+    match error {
+        Error::UnexpectedPdu { .. }
+        | Error::UnknownPdu { .. }
+        | Error::ReceivePdu {
+            source: ReadError::InvalidPduVariable { .. },
+            ..
+        } => {
+            anyhow!("the peer broke the association protocol")
+        }
+        error => anyhow!(error).context("no association"),
+    }
+}
+
+/// Encodes a data set that travels with a command.
+pub fn encode_data(data: &Dataset, transfer_syntax: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    data.write_dataset_with_ts(&mut bytes, uncompressed(transfer_syntax)?)?;
+    Ok(bytes)
+}
+
+/// Decodes a data set that came with a command. Not meant for images, which are kept as they are.
+pub fn decode_data(bytes: &[u8], transfer_syntax: &str) -> Result<Dataset> {
+    let syntax = uncompressed(transfer_syntax)?;
+    ensure!(bytes.len() <= MAX_DATA, "the data set is too large");
+    check_structure(bytes, syntax)?;
+    let data = Dataset::read_dataset_with_ts(bytes, syntax).context("unreadable data set")?;
+    // ponytail: the library reads only the first of several character sets. Decode the escape
+    // sequences here if a RIS uses them; most send ISO_IR 192.
+    let sets = data.get(tags::SPECIFIC_CHARACTER_SET);
+    let several = sets.is_some_and(|sets| sets.value().multiplicity() > 1);
+    ensure!(
+        !several || !bytes.contains(&0x1B),
+        "the text switches between character sets, which is not supported"
+    );
+    Ok(data)
+}
+
+fn uncompressed(transfer_syntax: &str) -> Result<&'static TransferSyntax> {
+    ensure!(
+        UNCOMPRESSED.contains(&transfer_syntax),
+        "transfer syntax {transfer_syntax} is not supported here"
+    );
+    TransferSyntaxRegistry
+        .get(transfer_syntax)
+        .context("unknown transfer syntax")
+}
+
+/// The parser behind `decode_data` would follow any nesting and reserve any length that a peer
+/// claims, either of which can end the process. This pass does neither. It also stops at a
+/// delimiter that ends nothing, because the library panics on what follows one, and at a length
+/// that splits a number, because the parser would then lose step with this pass.
+fn check_structure(bytes: &[u8], syntax: &TransferSyntax) -> Result<()> {
+    let mut reader = LazyDataSetReader::new_with_ts(Cursor::new(bytes), syntax)?;
+    // open sequences and open items; the innermost of the two is an item when they are equal
+    let (mut depth, mut items) = (0, 0);
+    while let Some(token) = reader.advance() {
+        // without the cause, which could quote the data
+        let token = token.map_err(|_| anyhow!("malformed data set"))?;
+        match &token {
+            LazyDataToken::SequenceStart { .. } => depth += 1,
+            LazyDataToken::ItemStart { .. } => items += 1,
+            LazyDataToken::ItemEnd => {
+                ensure!(items > 0 && items == depth, "malformed data set");
+                items -= 1;
+            }
+            LazyDataToken::SequenceEnd => {
+                ensure!(depth > items, "malformed data set");
+                depth -= 1;
+            }
+            LazyDataToken::LazyValue { header, .. } => {
+                let unit = match header.vr {
+                    VR::SS | VR::US | VR::OW => 2,
+                    VR::AT | VR::FL | VR::OF | VR::SL | VR::UL | VR::OL => 4,
+                    VR::FD | VR::OD | VR::SV | VR::UV | VR::OV => 8,
+                    _ => 1,
+                };
+                let length = header.len.get().context("malformed data set")?;
+                ensure!(
+                    length as usize <= bytes.len() && length % unit == 0,
+                    "malformed data set"
+                );
+            }
+            LazyDataToken::PixelSequenceStart => bail!("unexpected image in a data set"),
+            _ => {}
+        }
+        ensure!(depth <= MAX_DEPTH, "the data set is nested too deeply");
+        token.skip().map_err(|_| anyhow!("malformed data set"))?;
+    }
+    Ok(())
 }
 
 /// The most data that fits in one fragment for this peer. Fragments must have an even length.
@@ -266,6 +382,8 @@ fn assemble(mut next: impl FnMut() -> Result<Option<PDataValue>>) -> Result<Opti
 pub struct Connection<A, S> {
     pub association: A,
     received: VecDeque<PDataValue>,
+    /// Requests of the peer that came while waiting for an answer.
+    early: VecDeque<Message>,
     last_message_id: u16,
     socket: PhantomData<S>,
 }
@@ -279,6 +397,7 @@ where
         Connection {
             association,
             received: VecDeque::new(),
+            early: VecDeque::new(),
             last_message_id: 0,
             socket: PhantomData,
         }
@@ -310,6 +429,13 @@ where
 
     /// The next message, or `None` once the peer asks to release the association.
     pub fn receive(&mut self) -> Result<Option<Message>> {
+        match self.early.pop_front() {
+            Some(message) => Ok(Some(message)),
+            None => self.read(),
+        }
+    }
+
+    fn read(&mut self) -> Result<Option<Message>> {
         let Connection {
             association,
             received,
@@ -341,9 +467,21 @@ where
         data: Option<&[u8]>,
     ) -> Result<Message> {
         self.send(context_id, command, data)?;
-        let answer = self
-            .receive()?
-            .context("the peer released the association instead of answering")?;
+        self.answer_to(command)
+    }
+
+    /// Waits for the response to a request, or for the next one if the request has several.
+    pub fn answer_to(&mut self, command: &Dataset) -> Result<Message> {
+        let answer = loop {
+            let message = self
+                .read()?
+                .context("the peer released the association instead of answering")?;
+            if command_field(&message.command)? & RESPONSE != 0 {
+                break message;
+            }
+            ensure!(self.early.len() < MAX_EARLY, "the peer does not answer");
+            self.early.push_back(message);
+        };
         let id = u16_of(&answer.command, tags::MESSAGE_ID_BEING_RESPONDED_TO)?;
         ensure!(
             command_field(&answer.command)? == command_field(command)? | RESPONSE
@@ -507,5 +645,167 @@ mod tests {
         assert!(decode_command(&level.repeat(4000)).is_err());
         // an element cut short
         assert!(decode_command(&[0, 0, 2]).is_err());
+    }
+
+    /// The library reads whole numbers only, but moves on by the length that the element claims. A
+    /// length in between would show the parser other elements than the check has seen.
+    #[test]
+    fn a_length_that_splits_a_number_cannot_hide_nesting() {
+        let level = [
+            0x08, 0, 0x40, 0x11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0, 0xE0, 0xFF, 0xFF, 0xFF,
+            0xFF,
+        ];
+        let hidden = level.repeat(3000);
+        let length = (hidden.len() as u32).to_le_bytes();
+        // an FD of 15 bytes, of which the parser reads 8
+        let data = [
+            &[0x18, 0, 0x87, 0x90, 15, 0, 0, 0][..],
+            &[0; 8],
+            &[9, 0, 1, 0, 7, 0, 0],
+            &[0, 9, 0, 1, 0x10],
+            &length,
+            &hidden,
+        ]
+        .concat();
+        assert!(decode_data(&data, uids::IMPLICIT_VR_LITTLE_ENDIAN).is_err());
+        // a group length of 7 bytes, of which the parser reads 4
+        let command = [
+            &[0, 0, 0, 0, 7, 0, 0, 0][..],
+            &[0; 4],
+            &[9, 0, 1],
+            &[0, 0, 1, 0x10],
+            &length,
+            &hidden,
+        ]
+        .concat();
+        assert!(decode_command(&command).is_err());
+        for (vr, unit) in [(*b"US", 2), (*b"AT", 4), (*b"FL", 4), (*b"FD", 8)] {
+            let element = |length: u8| {
+                let header = [9, 0, 1, 0x10, vr[0], vr[1], length, 0];
+                [&header[..], &vec![0; length.into()]].concat()
+            };
+            let syntax = uids::EXPLICIT_VR_LITTLE_ENDIAN;
+            assert!(decode_data(&element(2 * unit), syntax).is_ok());
+            assert!(decode_data(&element(2 * unit - 1), syntax).is_err());
+        }
+    }
+
+    /// Damages a data set at random places: any result will do, except a panic or a crash.
+    /// Set DAMAGE_ROUNDS for a longer run.
+    #[test]
+    fn random_damage_is_never_a_crash() {
+        let rounds = std::env::var("DAMAGE_ROUNDS").map_or(4_000, |n| n.parse().unwrap());
+        let element = |tag, vr, value| DataElement::new(tag, vr, value);
+        let nest = |inner: Vec<Dataset>| {
+            let items = dicom_core::value::DataSetSequence::from(inner);
+            Dataset::from_element_iter([
+                element(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("A^B")),
+                element(tags::ROWS, VR::US, PrimitiveValue::from(1_u16)),
+                element(
+                    tags::EVENT_ELAPSED_TIMES,
+                    VR::DS,
+                    PrimitiveValue::from("1.5"),
+                ),
+                element(
+                    tags::RECOMMENDED_DISPLAY_FRAME_RATE_IN_FLOAT,
+                    VR::FL,
+                    1_f32.into(),
+                ),
+                DataElement::new(tags::REFERENCED_IMAGE_SEQUENCE, VR::SQ, items),
+            ])
+        };
+        let data = nest(vec![nest(vec![nest(vec![]), nest(vec![])]), nest(vec![])]);
+        let command = encode_command(&request(Operation::CEcho, 1, "1.2", None), false).unwrap();
+        let mut state = 0x2545_F491_4F6C_DD1D_u64; // xorshift, the same in every run
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        for syntax in UNCOMPRESSED {
+            let good = encode_data(&data, syntax).unwrap();
+            assert!(decode_data(&good, syntax).is_ok());
+            for _ in 0..rounds {
+                for (bytes, is_command) in [(&good, false), (&command, true)] {
+                    let mut bytes = bytes.clone();
+                    for _ in 0..=random(4) {
+                        let at = random(bytes.len());
+                        // small values and those of delimiters do the most harm
+                        let harmful = [0, 1, 7, 8, 0xFE, 0xFF, 0xE0, 0x0D, 0xDD, random(256) as u8];
+                        bytes[at] = harmful[random(harmful.len())];
+                    }
+                    if is_command {
+                        let _ = decode_command(&bytes);
+                    } else {
+                        let _ = decode_data(&bytes, syntax);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Data sets from peers go through the same trusting parser as commands.
+    #[test]
+    fn hostile_data_sets_are_errors() {
+        let syntax = uids::IMPLICIT_VR_LITTLE_ENDIAN;
+        let undefined = [
+            0x08, 0, 0x40, 0x11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0, 0xE0, 0xFF, 0xFF, 0xFF,
+            0xFF,
+        ];
+        assert!(decode_data(&undefined.repeat(4000), syntax).is_err());
+        // the same with explicit lengths, from the inside out
+        let mut nested: Vec<u8> = Vec::new();
+        for _ in 0..4000 {
+            let item = [
+                &[0xFE, 0xFF, 0, 0xE0][..],
+                &(nested.len() as u32).to_le_bytes(),
+            ]
+            .concat();
+            let length = (nested.len() + 8) as u32;
+            let sequence = [&[0x08, 0, 0x40, 0x11][..], &length.to_le_bytes(), &item].concat();
+            nested = [sequence, nested].concat();
+        }
+        assert!(decode_data(&nested, syntax).is_err());
+        // a patient name that claims 4 GB
+        let huge = [0x10, 0, 0x10, 0, 0xFE, 0xFF, 0xFF, 0xFF, b'A', b'B'];
+        assert!(decode_data(&huge, syntax).is_err());
+        // delimiters without the item or sequence that they would end
+        let item = [0xFE, 0xFF, 0, 0xE0, 0, 0, 0, 0];
+        let item_end = [0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0];
+        let sequence_end = [0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0];
+        let sequence = [0x08, 0, 0x40, 0x11, 0xFF, 0xFF, 0xFF, 0xFF];
+        for stray in [
+            [item_end, item].concat(),
+            [item_end, sequence_end].concat(),
+            [sequence, item_end, item].concat(),
+            [sequence, item_end, sequence_end, item].concat(),
+        ] {
+            assert!(decode_data(&stray, syntax).is_err(), "{stray:02X?}");
+        }
+        // this one the library ignores, so it only must not panic
+        let _ = decode_data(&sequence_end.repeat(2), syntax);
+        // many tiny items take far more memory than bytes
+        assert!(decode_data(&vec![0; MAX_DATA + 1], syntax).is_err());
+        // a compressed data set could expand without limit
+        assert!(decode_data(&[], uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN).is_err());
+    }
+
+    /// The library reads only the first of several character sets, so it would garble the others.
+    #[test]
+    fn a_switch_of_character_set_is_an_error_instead_of_a_wrong_name() {
+        let syntax = uids::EXPLICIT_VR_LITTLE_ENDIAN;
+        let data = |name: &[u8]| {
+            let set = br"\ISO 2022 IR 127";
+            [
+                &[8, 0, 5, 0, b'C', b'S', set.len() as u8, 0][..],
+                set,
+                &[0x10, 0, 0x10, 0, b'P', b'N', name.len() as u8, 0],
+                name,
+            ]
+            .concat()
+        };
+        assert!(decode_data(&data(b"PLAIN^A "), syntax).is_ok());
+        assert!(decode_data(&data(b"\x1b-G\xc8\xe8^A "), syntax).is_err());
     }
 }

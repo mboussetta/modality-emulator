@@ -12,11 +12,11 @@ linux:
     - apt-get update && apt-get install -y --no-install-recommends dcmtk
     - cargo fmt --check
     - cargo clippy --locked --all-targets -- -D warnings
-    # the ignored tests exchange images with DCMTK
+    # the ignored tests exchange messages with DCMTK
     - cargo test --locked -- --include-ignored
     - cargo build --locked --release
   artifacts:
-    paths: [target/release/modality-emulator]
+    paths: [target/release/modality-emulator, target/release/modality-emulator-cli]
     expire_in: 1 week
 
 windows:
@@ -26,5 +26,7 @@ windows:
     - rustup target add x86_64-pc-windows-gnu
     - cargo build --locked --release --target x86_64-pc-windows-gnu
   artifacts:
-    paths: [target/x86_64-pc-windows-gnu/release/modality-emulator.exe]
+    paths:
+      - target/x86_64-pc-windows-gnu/release/modality-emulator.exe
+      - target/x86_64-pc-windows-gnu/release/modality-emulator-cli.exe
     expire_in: 1 week

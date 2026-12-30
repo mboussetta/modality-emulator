@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use dicom_core::{DataElement, PrimitiveValue, VR};
+use dicom_core::value::DataSetSequence;
+use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+use dicom_ul::association::server::ServerAssociationOptions;
+use modality_emulator::dimse::{Connection, Dataset, decode_data, encode_data};
 use modality_emulator::scp::{Event, Listener};
 use modality_emulator::scu::Peer;
 
@@ -80,4 +83,106 @@ pub fn ct(dir: &Path, sop_instance: &str) -> PathBuf {
         sop_instance,
         uids::EXPLICIT_VR_LITTLE_ENDIAN,
     )
+}
+
+/// A message to send: a command and its data set.
+pub type Reply = (Dataset, Option<Dataset>);
+
+/// A RIS or PACS that answers each message with what `answer` returns. It speaks Implicit VR.
+pub fn fake_peer(
+    mut answer: impl FnMut(&Dataset, Option<Dataset>) -> Vec<Reply> + Send + 'static,
+) -> u16 {
+    const SYNTAX: &str = uids::IMPLICIT_VR_LITTLE_ENDIAN;
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in socket.incoming() {
+            let mut options = ServerAssociationOptions::new()
+                .accept_any()
+                .with_transfer_syntax(SYNTAX);
+            for class in [
+                uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND,
+                uids::MODALITY_PERFORMED_PROCEDURE_STEP,
+                uids::STORAGE_COMMITMENT_PUSH_MODEL,
+                uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+            ] {
+                options = options.with_abstract_syntax(class);
+            }
+            let Ok(association) = options.establish(stream.unwrap()) else {
+                continue;
+            };
+            let mut connection = Connection::new(association);
+            while let Ok(Some(message)) = connection.receive() {
+                let data = message.data.map(|d| decode_data(&d, SYNTAX).unwrap());
+                for (command, data) in answer(&message.command, data) {
+                    let data = data.map(|d| encode_data(&d, SYNTAX).unwrap());
+                    connection
+                        .send(message.context_id, &command, data.as_deref())
+                        .unwrap();
+                }
+            }
+            let _ = connection.association.send(&dicom_ul::Pdu::ReleaseRP);
+        }
+    });
+    port
+}
+
+pub fn text(object: &Dataset, tag: Tag) -> String {
+    object
+        .get(tag)
+        .unwrap_or_else(|| panic!("no {tag}"))
+        .to_str()
+        .unwrap()
+        .into_owned()
+}
+
+/// The only item of a sequence.
+pub fn item(object: &Dataset, tag: Tag) -> Dataset {
+    let items = object
+        .get(tag)
+        .unwrap_or_else(|| panic!("no {tag}"))
+        .items()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{tag}");
+    items[0].clone()
+}
+
+/// What a RIS returns for one scheduled exam.
+pub fn worklist_item(charset: &str, patient_name: &str) -> Dataset {
+    let text = |tag, vr, value: &str| DataElement::new(tag, vr, PrimitiveValue::from(value));
+    let step = Dataset::from_element_iter([
+        text(tags::MODALITY, VR::CS, "CT"),
+        text(tags::SCHEDULED_STATION_AE_TITLE, VR::AE, "CT1"),
+        text(
+            tags::SCHEDULED_PROCEDURE_STEP_START_DATE,
+            VR::DA,
+            "20270102",
+        ),
+        text(tags::SCHEDULED_PROCEDURE_STEP_START_TIME, VR::TM, "0830"),
+        text(
+            tags::SCHEDULED_PERFORMING_PHYSICIAN_NAME,
+            VR::PN,
+            "SIMULATED^DOCTOR",
+        ),
+        text(tags::SCHEDULED_PROCEDURE_STEP_DESCRIPTION, VR::LO, "Thorax"),
+        text(tags::SCHEDULED_PROCEDURE_STEP_ID, VR::SH, "SPS1"),
+    ]);
+    Dataset::from_element_iter([
+        text(tags::SPECIFIC_CHARACTER_SET, VR::CS, charset),
+        text(tags::ACCESSION_NUMBER, VR::SH, "ACC1"),
+        text(tags::REFERRING_PHYSICIAN_NAME, VR::PN, ""),
+        text(tags::PATIENT_NAME, VR::PN, patient_name),
+        text(tags::PATIENT_ID, VR::LO, "SIM-0001"),
+        text(tags::PATIENT_BIRTH_DATE, VR::DA, "19800101"),
+        text(tags::PATIENT_SEX, VR::CS, "F"),
+        text(tags::STUDY_INSTANCE_UID, VR::UI, "2.25.777"),
+        text(tags::REQUESTED_PROCEDURE_DESCRIPTION, VR::LO, "CT thorax"),
+        text(tags::REQUESTED_PROCEDURE_ID, VR::SH, "RP1"),
+        text(tags::REQUESTED_PROCEDURE_PRIORITY, VR::SH, "ROUTINE"),
+        DataElement::new(
+            tags::SCHEDULED_PROCEDURE_STEP_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![step]),
+        ),
+    ])
 }

@@ -1,3 +1,5 @@
 /target
+# where the command-line program keeps exams by default
+/exams
 # Patient files must never be committed. This only catches the usual extension.
 *.[dD][cC][mM]
