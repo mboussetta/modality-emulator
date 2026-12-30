@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- The same UpgradeCode for ever: by it an installer finds the version that is there. -->
+  <Product Id="*" UpgradeCode="eb05f495-e690-4418-9931-d9bd271d1321" Name="DICOM Modality Emulator"
+           Version="$(var.version)" Manufacturer="FireThunder" Language="1033">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="Emulates DICOM imaging equipment, to test a RIS or PACS"/>
+    <!-- each build is another product to Windows, also with the same version -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version is installed already."/>
+    <Media Id="1" Cabinet="programs.cab" EmbedCab="yes"/>
+    <Icon Id="icon.ico" SourceFile="packaging/icon.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="icon.ico"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="DICOM Modality Emulator">
+          <Component Id="Application" Guid="2ef8e27f-1c10-4bba-b614-1d8b0a51eba6" Win64="yes">
+            <File Id="Application" Source="$(var.programs)/modality-emulator.exe" KeyPath="yes"/>
+          </Component>
+          <Component Id="CommandLine" Guid="927a2c2e-2bb9-4f1c-9441-840a9b27dde7" Win64="yes">
+            <File Id="CommandLine" Source="$(var.programs)/modality-emulator-cli.exe" KeyPath="yes"/>
+            <Environment Id="Path" Name="PATH" Value="[INSTALLDIR]" Action="set" Part="last"
+                         System="yes" Permanent="no"/>
+          </Component>
+          <Component Id="Documents" Guid="f6388d8e-d963-4b42-9604-e9cbaeba63cb" Win64="yes">
+            <File Id="Guide" Source="$(var.documents)/user-guide.html" KeyPath="yes"/>
+            <File Id="Statement" Source="$(var.documents)/conformance-statement.html"/>
+            <File Id="Licences" Source="$(var.documents)/licences.html"/>
+            <File Id="LicencesRust" Source="$(var.documents)/licences-rust.html"/>
+            <File Id="LicencesMingw" Source="$(var.documents)/licences-mingw-w64.txt"/>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Shortcuts" Guid="66b968bf-f7c1-4f46-ad03-b4bf7fbefe78" Win64="yes">
+          <Shortcut Id="StartApplication" Name="DICOM Modality Emulator" Target="[INSTALLDIR]modality-emulator.exe"
+                    WorkingDirectory="INSTALLDIR" Icon="icon.ico"/>
+          <Shortcut Id="StartGuide" Name="DICOM Modality Emulator user guide" Target="[INSTALLDIR]user-guide.html"/>
+          <RegistryValue Root="HKLM" Key="Software\FireThunder\DICOM Modality Emulator" Name="shortcuts"
+                         Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Everything" Level="1">
+      <ComponentRef Id="Application"/>
+      <ComponentRef Id="CommandLine"/>
+      <ComponentRef Id="Documents"/>
+      <ComponentRef Id="Shortcuts"/>
+    </Feature>
+  </Product>
+</Wix>

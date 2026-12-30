@@ -3,7 +3,7 @@ mod common;
 use common::dir;
 
 use modality_emulator::compress::Compression;
-use modality_emulator::config::Config;
+use modality_emulator::config::{self, Config};
 use modality_emulator::scu::Secret;
 use modality_emulator::tls::Protection;
 
@@ -165,4 +165,16 @@ fn only_the_user_can_read_the_settings() {
     assert_eq!(mode.mode() & 0o777, 0o600);
     assert!(!format!("{config:?}").contains("S3CRET"));
     assert_eq!(Config::load(&dir).unwrap(), Some(config));
+}
+
+/// The exams and what an archive sent are in it.
+#[cfg(unix)]
+#[test]
+fn other_accounts_cannot_look_into_the_new_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = dir("config-folder").join("new");
+    config::create(&folder).unwrap();
+    config::create(&folder).unwrap(); // at the next start it is there
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
 }

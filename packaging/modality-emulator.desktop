@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DICOM Modality Emulator
+Comment=Emulates imaging equipment, to test a RIS or PACS
+Exec=modality-emulator
+Icon=modality-emulator
+Categories=Science;MedicalSoftware;
+Keywords=DICOM;PACS;RIS;worklist;MPPS;
+StartupWMClass=modality-emulator

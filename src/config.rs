@@ -136,7 +136,7 @@ impl Default for Config {
 }
 
 /// What DICOM allows, and accents and outer spaces left out because peers disagree about them.
-fn check_ae_title(title: &str) -> Result<()> {
+pub fn check_ae_title(title: &str) -> Result<()> {
     let allowed = |c: char| c.is_ascii_graphic() && c != '\\' || c == ' ';
     ensure!(
         (1..=16).contains(&title.len()) && title.chars().all(allowed) && title.trim() == title,
@@ -242,4 +242,16 @@ pub fn directory() -> Result<PathBuf> {
     };
     let base = base.context("this user has no home directory")?;
     Ok(base.join("modality-emulator"))
+}
+
+/// Creates that folder. On Linux other accounts cannot look into a new one: exams, and what an archive
+/// sent, are in it. Windows keeps LOCALAPPDATA from them already.
+pub fn create(directory: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(directory)
+        .with_context(|| format!("cannot create {}", directory.display()))
 }

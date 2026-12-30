@@ -231,7 +231,15 @@ fn common(exam: &Exam, number: usize, sop_instance: &str) -> Dataset {
         ));
     }
     copy_present(item, &IDENTITY, &mut object);
-    copy_present(item, &[tags::REFERENCED_STUDY_SEQUENCE], &mut object);
+    copy_present(
+        item,
+        &[
+            tags::REFERENCED_STUDY_SEQUENCE,
+            tags::PATIENT_SIZE,
+            tags::PATIENT_WEIGHT,
+        ],
+        &mut object,
+    );
     // an unscheduled exam has no request to refer to
     let mut request = Dataset::new_empty();
     copy_present(item, &[tags::REQUESTED_PROCEDURE_ID], &mut request);

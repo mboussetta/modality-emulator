@@ -6,12 +6,17 @@ use modality_emulator::config;
 use modality_emulator::ui::{APP_NAME, Window};
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon.png"));
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default().with_inner_size([1200.0, 760.0]),
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1200.0, 760.0])
+            // the name of the .desktop file, by which Linux finds the icon in the task bar
+            .with_app_id("modality-emulator")
+            .with_icon(icon.unwrap_or_default()),
         ..Default::default()
     };
     let dir = config::directory().and_then(|dir| {
-        std::fs::create_dir_all(&dir)?;
+        config::create(&dir)?;
         Ok(dir)
     });
     match dir {

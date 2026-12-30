@@ -1,0 +1,9 @@
+<!-- The icon of the application. After a change, make icon.png (256 pixels) with rsvg-convert, and
+     icon.ico (16, 48 and 256 pixels) with icotool. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="#12343b"/>
+  <circle cx="128" cy="116" r="70" fill="none" stroke="#e8f1f2" stroke-width="26"/>
+  <path d="M66 116h30l12-26 20 52 14-26h48" fill="none" stroke="#4fd1c5" stroke-width="11"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="40" y="198" width="176" height="18" rx="9" fill="#4fd1c5"/>
+</svg>

@@ -275,3 +275,38 @@ fn an_exam_that_nobody_could_call_back_for_does_not_begin() {
     );
     assert!(operations(&seen).is_empty());
 }
+
+/// Peers cut a longer one off or refuse it, which is hard to understand from their answer.
+#[test]
+fn an_ae_title_that_dicom_does_not_allow_is_a_wrong_argument() {
+    let dir = dir("cli-title");
+    let (long, fine) = ("A".repeat(17), "RIS@127.0.0.1:1");
+    let peer = format!("{long}@127.0.0.1:1");
+    for arguments in [
+        &["echo", &peer][..],
+        &["echo", fine, "--station", &long],
+        &["echo", fine, "--station", "RÉA"],
+        &["worklist", fine, "--station", &long],
+    ] {
+        let output = run(&dir, arguments);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{errors}");
+        assert!(errors.contains("is not an AE title"), "{errors}");
+    }
+}
+
+#[test]
+fn help_is_there_after_a_command_too() {
+    for arguments in [
+        &["--help"][..],
+        &["-h"],
+        &["help"],
+        &["exam", "--help"],
+        &["echo", "-h"],
+    ] {
+        let output = run(Path::new("."), arguments);
+        assert!(output.status.success(), "{arguments:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}");
+        assert!(done(&output).contains("Exit codes"), "{arguments:?}");
+    }
+}

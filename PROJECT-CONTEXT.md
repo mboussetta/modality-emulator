@@ -1,6 +1,6 @@
 # PROJECT-CONTEXT: DICOM Modality Emulator
 
-Last refreshed: 2026-12-30 (phase 6 complete). Update this file when the architecture or commands change.
+Last refreshed: 2026-12-30 (phase 7, release 1.0.0). Update this file when the architecture or commands change.
 
 ## What it is
 
@@ -8,7 +8,7 @@ A desktop application for Linux and Windows that behaves like DICOM imaging equi
 network. It is meant for testing RIS, PACS and CVIS systems without a real scanner.
 It is a test tool, not a medical device: everything it generates is synthetic.
 
-**Status: phases 0 to 6 complete.** The application and the command-line program run full exams for the
+**Status: all phases are complete; version 1.0.0.** The application and the command-line program run full exams for the
 22 kinds of equipment in `KINDS` (`src/modality/mod.rs`), or send the user's own files.
 
 ## Stack
@@ -46,6 +46,11 @@ It is a test tool, not a medical device: everything it generates is synthetic.
 | `src/media.rs` | A folder with a DICOMDIR | exists |
 | `src/scp.rs` | Listener: echo, store, commitment results | exists |
 | `vendor/dicom-ul/` | dicom-ul 0.10.1 with one fix, explained in its `Cargo.toml`: a peer that hung up early kept a thread of the listener busy for ever. Remove it once a release has the fix | exists |
+| `docs/` | User guide and DICOM conformance statement; `packaging/` makes HTML of them | exists |
+| `packaging/` | `linux.sh` (.deb, AppImage) and `windows.sh` (.msi, by `wixl`); both call `documents.sh` | exists |
+
+When a service, a limit or a text on the screen changes, change `docs/` in the same commit: the
+conformance statement lists every SOP class, status and limit, and the guide quotes the messages.
 
 To add a modality: write its `make` function and add a line to `KINDS` in `src/modality/mod.rs`. The
 settings, the window, the SIMULATED test and `tests/dciodvfy.sh` take it from there; what is special
@@ -88,7 +93,7 @@ Known limits, to lift when a need shows up:
 - dcm4chee cannot receive availability notices or prints; pynetdicom (`tests/scp.py`) and `dcmprscp` stand in.
 - A station has one RIS, for its worklist and its MPPS both, and one PACS, for storage and commitment.
 - Replay keeps compressed pixels as they are: no burned-in mark, only the notes in front of a JPEG are
-  taken out. Undeclared text in pixels and ICC profiles stay. The README tells the user.
+  taken out. Undeclared text in pixels and ICC profiles stay. The user guide tells the user.
 - The dose reports were checked by hand with PixelMed's `DicomSRValidator`. It is from 2018 and knows only
   the older SRT codes, so the SNOMED codes were translated in a copy first. No script in this repository.
 - The application reads every exam ever made when it starts, and never deletes one.
@@ -106,10 +111,16 @@ tests/dciodvfy.sh                              # every modality against dciodvfy
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 cargo build --release
+packaging/linux.sh; packaging/windows.sh       # after a release build for that system
 ```
 
-CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two Docker checks, and cross-compiles the Windows
-`.exe` with MinGW. No test runs on Windows itself: check the `.exe` there by hand.
+CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two Docker checks, and cross-compiles for
+Windows with MinGW. It also makes the packages. No test runs on Windows itself: check the `.msi` there by hand.
+
+For a new version, change `version` in `Cargo.toml` (the packages take it from there), and the file names and
+versions in `README.md` and `docs/`. Never change the `UpgradeCode` in the `.wxs`: by it the installer finds the
+old version. The packages are not signed. A library with a licence that `packaging/about.toml` does not list
+stops the packaging: look at it before adding it.
 
 ## Conventions
 

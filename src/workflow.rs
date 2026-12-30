@@ -278,9 +278,13 @@ impl Exam {
         modality::kind_of(&self.modality()).usual
     }
 
-    /// Performed Procedure Step ID, 14 of the 16 characters it may have.
+    /// Performed Procedure Step ID, of at most 16 characters: the start, and four digits of a
+    /// random UID, because two stations can start in the same second.
     pub(crate) fn step_id(&self) -> String {
-        format!("{}{}", self.date, self.time)
+        let day = self.date.get(2..).unwrap_or_default();
+        let random = self.series_uid.len().saturating_sub(4);
+        let random = self.series_uid.get(random..).unwrap_or_default();
+        format!("{day}{}{random}", self.time)
     }
 
     fn expect(&self, state: StepState) -> Result<()> {

@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -341,6 +342,8 @@ fn an_exam_with_damaged_files_is_an_error() {
 fn what_identifies_the_patient_and_the_request_reaches_mpps_and_image() {
     let mut item_ = worklist_item("ISO_IR 192", "A^B");
     item_.put_str(tags::ISSUER_OF_PATIENT_ID, VR::LO, "HOSPITAL");
+    item_.put_str(tags::PATIENT_WEIGHT, VR::DS, "71.5"); // PET uptake values need it
+    item_.put_str(tags::PATIENT_SIZE, VR::DS, "1.80");
     let (port, seen) = fake_ris(vec![], 0);
     let mut exam = exam("issuer", item_);
     exam.start(Some(&peer("RIS", port))).unwrap();
@@ -352,6 +355,27 @@ fn what_identifies_the_patient_and_the_request_reaches_mpps_and_image() {
         let description = text(object, tags::PERFORMED_PROCEDURE_STEP_DESCRIPTION);
         assert_eq!(description, "Thorax");
     }
+    assert_eq!(text(&image, tags::PATIENT_WEIGHT), "71.5");
+    assert_eq!(text(&image, tags::PATIENT_SIZE), "1.80");
+}
+
+/// Two stations can begin in the same second.
+#[test]
+fn steps_that_start_together_have_different_ids() {
+    let ids: HashSet<String> = ["same-1", "same-2"]
+        .map(|name| {
+            let (port, seen) = fake_ris(vec![], 0);
+            let mut exam = exam(name, worklist_item("ISO_IR 192", "A^B"));
+            exam.start(Some(&peer("RIS", port))).unwrap();
+            let id = text(
+                &seen.recv().unwrap().2.unwrap(),
+                tags::PERFORMED_PROCEDURE_STEP_ID,
+            );
+            assert_eq!(id.len(), 16, "{id}"); // the most that fits
+            id
+        })
+        .into();
+    assert_eq!(ids.len(), 2, "{ids:?}");
 }
 
 #[test]

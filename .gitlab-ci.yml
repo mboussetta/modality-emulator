@@ -1,7 +1,8 @@
-# Checks and builds the emulator for Linux and Windows.
+# Checks the emulator, and makes its packages for Linux and its installer for Windows.
 # Runs on the Docker executor. The Windows .exe is cross-compiled, so no Windows runner is needed.
 default:
-  image: rust:1.101-slim
+  # Debian 13 on purpose: programs built with a newer glibc do not start on Ubuntu 22.04
+  image: rust:1.101-slim-trixie
 
 stages: [build]
 
@@ -9,25 +10,25 @@ linux:
   stage: build
   script:
     - rustup component add clippy rustfmt
-    - apt-get update && apt-get install -y --no-install-recommends dcmtk libopenjp2-tools python3-pip
+    - apt-get update && apt-get install -y --no-install-recommends dcmtk libopenjp2-tools python3-pip curl pandoc squashfs-tools
     - pip install --break-system-packages pydicom==3.0.2 pynetdicom==3.0.4 # Debian does not have it
     - cargo fmt --check
     - cargo clippy --locked --all-targets -- -D warnings
     # the ignored tests need DCMTK, OpenJPEG and pynetdicom
     - cargo test --locked -- --include-ignored
     - cargo build --locked --release
+    - packaging/linux.sh
   artifacts:
-    paths: [target/release/modality-emulator, target/release/modality-emulator-cli]
+    paths: [target/package/*.deb, target/package/*.AppImage]
     expire_in: 1 week
 
 windows:
   stage: build
   script:
-    - apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+    - apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 curl pandoc wixl
     - rustup target add x86_64-pc-windows-gnu
     - cargo build --locked --release --target x86_64-pc-windows-gnu
+    - packaging/windows.sh
   artifacts:
-    paths:
-      - target/x86_64-pc-windows-gnu/release/modality-emulator.exe
-      - target/x86_64-pc-windows-gnu/release/modality-emulator-cli.exe
+    paths: [target/package/*.msi]
     expire_in: 1 week

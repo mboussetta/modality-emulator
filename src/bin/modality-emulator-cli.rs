@@ -236,7 +236,7 @@ fn peer(text: &str) -> Result<Peer> {
         let port = port.parse().ok()?;
         // an IPv6 address has brackets here but not in the socket address
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        (!ae_title.is_empty() && !host.is_empty()).then(|| Peer {
+        (!host.is_empty()).then(|| Peer {
             ae_title: ae_title.into(),
             host: host.into(),
             port,
@@ -244,7 +244,10 @@ fn peer(text: &str) -> Result<Peer> {
             ..Peer::default()
         })
     });
-    parts.with_context(|| format!("{text:?} is not of the form AE@host:port or AE@host:port/tls"))
+    let peer = parts
+        .with_context(|| format!("{text:?} is not of the form AE@host:port or AE@host:port/tls"))?;
+    config::check_ae_title(&peer.ae_title)?;
+    Ok(peer)
 }
 
 /// What to do, with every argument checked, so that wrong ones have no effect at all.
@@ -338,6 +341,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
     };
     known.push("--user");
     let mut args = Args::parse(args, &known)?;
+    config::check_ae_title(args.station())?;
     if name == "exam" {
         ensure!(
             args.values.is_empty(),
@@ -466,15 +470,14 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1).peekable();
-    if matches!(
-        args.peek().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "help")
+        || args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let command = match command(args) {
+    let command = match command(args.into_iter()) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("error: {error:#}\n\n{USAGE}");

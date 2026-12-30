@@ -1,6 +1,6 @@
 [package]
 name = "modality-emulator"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Emulates DICOM imaging modalities: worklist, MPPS, storage, storage commitment"
@@ -27,6 +27,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+strip = true
 
 [profile.dev]
 debug = "line-tables-only"

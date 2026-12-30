@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Licences of the libraries in DICOM Modality Emulator</title>
+<style>body { max-width: 60em; margin: 2em auto; padding: 0 1em; font-family: sans-serif }
+pre { white-space: pre-wrap; background: #f4f4f4; padding: 1em }</style>
+<h1>Licences of the libraries in DICOM Modality Emulator</h1>
+<p>The programs contain these libraries. This page has the text of each licence, after the names of
+the libraries that have it.</p>
+<h2>Overview</h2>
+<ul>{{#each overview}}
+<li><a href="#{{id}}">{{name}}</a>: {{count}}</li>{{/each}}
+<li><a href="#more">Fonts, compiler and code within the libraries</a></li>
+</ul>
+{{#each licenses}}
+<h2{{#if first_of_kind}} id="{{id}}"{{/if}}>{{name}}</h2>
+<ul>{{#each used_by}}
+<li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
