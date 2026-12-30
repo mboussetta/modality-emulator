@@ -7,6 +7,13 @@ description = "Emulates DICOM imaging modalities: worklist, MPPS, storage, stora
 publish = false
 
 [dependencies]
+anyhow = "1"
+dicom-core = "0.10.1"
+dicom-dictionary-std = "0.10.1"
+dicom-encoding = "0.10.1"
+dicom-object = "0.10.1"
+dicom-transfer-syntax-registry = "0.10.1"
+dicom-ul = "0.10.1"
 eframe = "0.38.1"
 
 [profile.dev]

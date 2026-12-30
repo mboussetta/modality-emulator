@@ -9,9 +9,11 @@ linux:
   stage: build
   script:
     - rustup component add clippy rustfmt
+    - apt-get update && apt-get install -y --no-install-recommends dcmtk
     - cargo fmt --check
     - cargo clippy --locked --all-targets -- -D warnings
-    - cargo test --locked
+    # the ignored tests exchange images with DCMTK
+    - cargo test --locked -- --include-ignored
     - cargo build --locked --release
   artifacts:
     paths: [target/release/modality-emulator]

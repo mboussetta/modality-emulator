@@ -1,0 +1,382 @@
+//! The listener: answers C-ECHO and receives C-STORE for the emulated stations.
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use dicom_dictionary_std::{tags, uids};
+use dicom_object::FileMetaTableBuilder;
+use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+use dicom_ul::Pdu;
+use dicom_ul::association::server::{AccessControl, ServerAssociation, ServerAssociationOptions};
+use dicom_ul::association::{Association, Error};
+use dicom_ul::pdu::{
+    AssociationRJServiceUserReason, PresentationContextNegotiated, PresentationContextResultReason,
+    UserIdentity,
+};
+
+use crate::dimse::{Connection, Message, Operation, RESPONSE, command_field, response, uid_of};
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// ponytail: the timeout is per read, so a hostile peer that trickles bytes keeps its place.
+// Give the association setup a deadline if the listener ever faces an open network.
+const MAX_CONNECTIONS: usize = 16;
+const C_CANCEL: u16 = 0x0FFF;
+
+const SUCCESS: u16 = 0x0000;
+const INVALID_INSTANCE: u16 = 0x0117;
+const CLASS_NOT_SUPPORTED: u16 = 0x0122;
+const UNRECOGNIZED_OPERATION: u16 = 0x0211;
+const OUT_OF_RESOURCES: u16 = 0xA700;
+const CANNOT_UNDERSTAND: u16 = 0xC000;
+
+/// What happened on the listener. Carries no patient data, so it is safe to log.
+#[derive(Debug)]
+pub enum Event {
+    Echo {
+        from: String,
+    },
+    Stored {
+        from: String,
+        sop_instance: String,
+        path: PathBuf,
+    },
+    Failed {
+        /// AE title of the peer, once it is known.
+        from: Option<String>,
+        error: String,
+    },
+}
+
+/// Runs until dropped. Associations that are open at that moment end on their own.
+pub struct Listener {
+    address: SocketAddr,
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Listens for associations addressed to one of `ae_titles` and stores files in `dir`.
+    pub fn start(
+        address: impl ToSocketAddrs,
+        ae_titles: Vec<String>,
+        dir: PathBuf,
+        events: Sender<Event>,
+    ) -> Result<Self> {
+        fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let socket = TcpListener::bind(address).context("cannot listen")?;
+        let address = socket.local_addr()?;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let thread = thread::spawn(move || {
+            // each connection holds a clone while it is open
+            let shared = Arc::new((ae_titles, dir));
+            for stream in socket.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let events = events.clone();
+                let fail = |error: String| {
+                    // nobody may be listening to events any more; that is not a problem
+                    let _ = events.send(Event::Failed { from: None, error });
+                };
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        fail(format!("cannot accept a connection: {error}"));
+                        // such as too many open files: do not spin
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                };
+                if Arc::strong_count(&shared) > MAX_CONNECTIONS {
+                    fail("too many open connections".into());
+                    continue;
+                }
+                let shared = shared.clone();
+                thread::spawn(move || {
+                    let (ae_titles, dir) = &*shared;
+                    let mut from = None;
+                    if let Err(error) = serve(stream, ae_titles, dir, &events, &mut from) {
+                        let error = format!("{error:#}");
+                        let _ = events.send(Event::Failed { from, error });
+                    }
+                });
+            }
+        });
+        Ok(Listener {
+            address,
+            stopping,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.address.port()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // wake the thread, which is waiting for a connection
+        let mut address = self.address;
+        if address.ip().is_unspecified() {
+            address.set_ip(match address.ip() {
+                IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let woken = TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
+        if let Some(thread) = self.thread.take()
+            && woken
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Stations<'a>(&'a [String]);
+
+impl AccessControl for Stations<'_> {
+    fn check_access(
+        &self,
+        _this: &str,
+        _calling: &str,
+        called: &str,
+        _identity: Option<&UserIdentity>,
+    ) -> Result<(), AssociationRJServiceUserReason> {
+        if self.0.iter().any(|title| title == called.trim()) {
+            Ok(())
+        } else {
+            Err(AssociationRJServiceUserReason::CalledAETitleNotRecognized)
+        }
+    }
+}
+
+/// The storage SOP classes of the DICOM dictionary, retired ones included, without the prefix that
+/// they share. dicom-dictionary-std knows them but does not let its list be read.
+const STORAGE_PREFIX: &str = "1.2.840.10008.5.1.4.1.1.";
+const STORAGE_CLASSES: &[&str] = &[
+    "1", "1.1", "1.1.1", "1.2", "1.2.1", "1.3", "1.3.1", "2", "2.1", "2.2", "2.3", "2.4", "2.5",
+    "3", "3.1", "4", "4.1", "4.2", "4.3", "4.4", "5", "6", "6.1", "6.2", "6.3", "7", "7.1", "7.2",
+    "7.3", "7.4", "8", "9", "9.1", "9.1.1", "9.1.2", "9.1.3", "9.1.4", "9.2.1", "9.3.1", "9.4.1",
+    "9.4.2", "9.5.1", "9.6.1", "9.6.2", "9.7.1", "9.7.2", "9.7.3", "9.7.4", "9.8.1", "9.100.1",
+    "9.100.2", "10", "11", "11.1", "11.2", "11.3", "11.4", "11.5", "11.6", "11.7", "11.8", "11.9",
+    "11.10", "11.11", "11.12", "12.1", "12.1.1", "12.2", "12.2.1", "12.3", "13.1.1", "13.1.2",
+    "13.1.3", "13.1.4", "13.1.5", "14.1", "14.2", "20", "30", "66", "66.1", "66.2", "66.3", "66.4",
+    "66.5", "66.6", "66.7", "66.8", "67", "68.1", "68.2", "77.1", "77.1.1", "77.1.1.1", "77.1.2",
+    "77.1.2.1", "77.1.3", "77.1.4", "77.1.4.1", "77.1.5.1", "77.1.5.2", "77.1.5.3", "77.1.5.4",
+    "77.1.5.5", "77.1.5.6", "77.1.5.7", "77.1.5.8", "77.1.6", "77.1.7", "77.1.8", "77.1.9", "77.2",
+    "78.1", "78.2", "78.3", "78.4", "78.5", "78.6", "78.7", "78.8", "79.1", "80.1", "81.1", "82.1",
+    "88.1", "88.2", "88.3", "88.4", "88.11", "88.22", "88.33", "88.34", "88.35", "88.40", "88.50",
+    "88.59", "88.65", "88.67", "88.68", "88.69", "88.70", "88.71", "88.72", "88.73", "88.74",
+    "88.75", "88.76", "88.77", "90.1", "91.1", "104.1", "104.2", "104.3", "104.4", "104.5", "128",
+    "128.1", "129", "130", "131", "200.1", "200.2", "200.3", "200.7", "200.8", "201.1", "481.1",
+    "481.2", "481.3", "481.4", "481.5", "481.6", "481.7", "481.8", "481.9", "481.10", "481.11",
+    "481.12", "481.13", "481.14", "481.15", "481.16", "481.17", "481.18", "481.19", "481.20",
+    "481.21", "481.22", "481.23", "481.24", "481.25", "501.1", "501.2.1", "501.2.2", "501.3",
+    "501.4", "501.5", "501.6", "601.1", "601.2", "601.3", "601.4", "601.5",
+];
+
+fn serve(
+    stream: TcpStream,
+    ae_titles: &[String],
+    dir: &Path,
+    events: &Sender<Event>,
+    from: &mut Option<String>,
+) -> Result<()> {
+    stream.set_nodelay(true)?;
+    let mut options = ServerAssociationOptions::new()
+        .ae_access_control(Stations(ae_titles))
+        .read_timeout(IDLE_TIMEOUT)
+        .write_timeout(IDLE_TIMEOUT)
+        .with_abstract_syntax(uids::VERIFICATION);
+    for class in STORAGE_CLASSES {
+        options = options.with_abstract_syntax(format!("{STORAGE_PREFIX}{class}"));
+    }
+    // files are kept as received, so any known transfer syntax will do
+    for syntax in TransferSyntaxRegistry.iter() {
+        options = options.with_transfer_syntax(syntax.uid());
+    }
+    let association = options.establish(stream).map_err(|error| match error {
+        // the library's text for these repeats everything the peer sent
+        Error::UnexpectedPdu { .. } | Error::UnknownPdu { .. } => {
+            anyhow!("the peer did not start with an association request")
+        }
+        error => anyhow!(error).context("no association"),
+    })?;
+    let peer: String = association.peer_ae_title().trim().to_owned();
+    let peer = peer.replace(char::is_control, "?"); // it goes into logs
+    *from = Some(peer.clone());
+    let mut connection = Connection::new(association);
+    let result = answer(&mut connection, &peer, dir, events);
+    if result.is_err() {
+        // the connection may be gone already
+        let _ = connection.association.abort();
+    }
+    result
+}
+
+fn answer(
+    connection: &mut Connection<ServerAssociation<TcpStream>, TcpStream>,
+    peer: &str,
+    dir: &Path,
+    events: &Sender<Event>,
+) -> Result<()> {
+    while let Some(message) = connection.receive()? {
+        let field = command_field(&message.command)?;
+        if field & RESPONSE != 0 || field == C_CANCEL {
+            continue; // these get no answer
+        }
+        let (status, event) = match Operation::from_field(field) {
+            Some(Operation::CEcho) => (SUCCESS, Event::Echo { from: peer.into() }),
+            Some(Operation::CStore) => keep(connection, &message, peer, dir),
+            _ => (
+                UNRECOGNIZED_OPERATION,
+                Event::Failed {
+                    from: Some(peer.into()),
+                    error: format!("command {field:04X}H is not supported"),
+                },
+            ),
+        };
+        // before the answer: an object is there even if the peer never hears of it
+        let _ = events.send(event);
+        connection.send(
+            message.context_id,
+            &response(&message.command, status)?,
+            None,
+        )?;
+    }
+    connection
+        .association
+        .send(&Pdu::ReleaseRP)
+        .context("could not confirm the release")
+}
+
+/// Stores the object of a C-STORE request. Gives the status to answer.
+fn keep(
+    connection: &Connection<ServerAssociation<TcpStream>, TcpStream>,
+    message: &Message,
+    peer: &str,
+    dir: &Path,
+) -> (u16, Event) {
+    let context = connection
+        .association
+        .presentation_contexts()
+        .iter()
+        .find(|c| {
+            c.id == message.context_id && c.reason == PresentationContextResultReason::Acceptance
+        });
+    match write_file(message, context, peer, dir) {
+        Ok((sop_instance, path)) => (
+            SUCCESS,
+            Event::Stored {
+                from: peer.into(),
+                sop_instance,
+                path,
+            },
+        ),
+        Err((status, error)) => (
+            status,
+            Event::Failed {
+                from: Some(peer.into()),
+                error: format!("object refused: {error:#}"),
+            },
+        ),
+    }
+}
+
+fn is_uid(uid: &str) -> bool {
+    (1..=64).contains(&uid.len()) && uid.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        // "." and ".." are directories
+        && uid.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn write_file(
+    message: &Message,
+    context: Option<&PresentationContextNegotiated>,
+    peer: &str,
+    dir: &Path,
+) -> Result<(String, PathBuf), (u16, anyhow::Error)> {
+    let refuse = |status, reason| Err((status, anyhow!("{reason}")));
+    let (Some(data), Some(context)) = (&message.data, context) else {
+        return refuse(
+            CANNOT_UNDERSTAND,
+            "no data set, or a context that was refused",
+        );
+    };
+    let sop_class = uid_of(&message.command, tags::AFFECTED_SOP_CLASS_UID).unwrap_or_default();
+    if sop_class != context.abstract_syntax || sop_class == uids::VERIFICATION {
+        return refuse(CLASS_NOT_SUPPORTED, "not the SOP class that was negotiated");
+    }
+    let sop_instance =
+        uid_of(&message.command, tags::AFFECTED_SOP_INSTANCE_UID).unwrap_or_default();
+    if !is_uid(&sop_instance) {
+        return refuse(INVALID_INSTANCE, "the SOP instance UID is not a UID");
+    }
+    // ponytail: an object that is sent again replaces the first one, even if it differs
+    let path = dir.join(format!("{sop_instance}.dcm"));
+    let write = || -> Result<()> {
+        // Written under a name of its own, then renamed: a file that is there is complete.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let partial = dir.join(format!("{sop_instance}.{number}.part"));
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid(&sop_class)
+            .media_storage_sop_instance_uid(&sop_instance)
+            .transfer_syntax(context.transfer_syntax.as_str())
+            .source_application_entity_title(peer)
+            .build()?;
+        let result = (|| -> Result<()> {
+            let mut file = BufWriter::new(File::create(&partial)?);
+            file.write_all(&[0; 128])?;
+            file.write_all(b"DICM")?;
+            meta.write(&mut file)?;
+            file.write_all(data)?;
+            file.flush()?;
+            drop(file); // Windows does not rename open files
+            fs::rename(&partial, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result
+    };
+    write().map_err(|error| (OUT_OF_RESOURCES, error))?;
+    Ok((sop_instance, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_classes_are_accepted_and_other_services_are_not() {
+        let accepted = |uid: &str| {
+            uid.strip_prefix(STORAGE_PREFIX)
+                .is_some_and(|class| STORAGE_CLASSES.contains(&class))
+        };
+        assert!(accepted(uids::CT_IMAGE_STORAGE));
+        assert!(accepted(uids::TWELVE_LEAD_ECG_WAVEFORM_STORAGE));
+        assert!(accepted(uids::X_RAY_RADIATION_DOSE_SR_STORAGE));
+        assert!(!accepted(uids::STORAGE_COMMITMENT_PUSH_MODEL));
+        assert!(!accepted(uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND));
+    }
+
+    #[test]
+    fn only_uids_become_file_names() {
+        assert!(is_uid("1.2.840.10008"));
+        for bad in ["", ".", "..", "../1", "1/2", "1\\2", "C:1", &"1".repeat(65)] {
+            assert!(!is_uid(bad), "{bad}");
+        }
+    }
+}

@@ -9,12 +9,13 @@ images to a production system.
 
 ## Status
 
-Phase 0 is complete; phase 1 is next. The application is an empty window for now; it has no DICOM features yet.
+Phases 0 and 1 are complete; phase 2 is next. The DICOM messaging works and is tested against DCMTK, but
+only as a library: the application itself is still an empty window.
 
 | Phase | Scope | Done |
 |---|---|---|
 | 0 | Project setup | 6 of 6 |
-| 1 | DICOM messaging | 0 of 5 |
+| 1 | DICOM messaging | 5 of 5 |
 | 2 | Exam workflow | 0 of 7 |
 | 3 | User interface, first modalities | 0 of 12 |
 | 4 | All modalities | 0 of 14 |
@@ -29,6 +30,7 @@ Needs Rust 1.95 or later.
 ```sh
 cargo run               # start the application
 cargo test              # run the tests
+cargo test -- --include-ignored   # also exchange images with DCMTK (needs it in /usr/bin)
 cargo build --release   # optimised build, in target/release/
 ```
 
@@ -50,11 +52,11 @@ A box is ticked only once the task has been verified, not when its code is writt
 
 ### Phase 1: DICOM messaging
 
-- [ ] Message layer: encode and decode C-* and N-* commands
-- [ ] Verification (C-ECHO), sending and answering
-- [ ] Storage (C-STORE), sending
-- [ ] Storage (C-STORE), receiving
-- [ ] Exchanges with DCMTK succeed in both directions
+- [x] Message layer: encode and decode C-* and N-* commands
+- [x] Verification (C-ECHO), sending and answering
+- [x] Storage (C-STORE), sending
+- [x] Storage (C-STORE), receiving
+- [x] Exchanges with DCMTK succeed in both directions
 
 ### Phase 2: Exam workflow
 
