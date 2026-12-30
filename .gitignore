@@ -1,0 +1,3 @@
+/target
+# Patient files must never be committed. This only catches the usual extension.
+*.[dD][cC][mM]

@@ -1,0 +1,28 @@
+# Checks and builds the emulator for Linux and Windows.
+# Runs on the Docker executor. The Windows .exe is cross-compiled, so no Windows runner is needed.
+default:
+  image: rust:1.101-slim
+
+stages: [build]
+
+linux:
+  stage: build
+  script:
+    - rustup component add clippy rustfmt
+    - cargo fmt --check
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo test --locked
+    - cargo build --locked --release
+  artifacts:
+    paths: [target/release/modality-emulator]
+    expire_in: 1 week
+
+windows:
+  stage: build
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+    - rustup target add x86_64-pc-windows-gnu
+    - cargo build --locked --release --target x86_64-pc-windows-gnu
+  artifacts:
+    paths: [target/x86_64-pc-windows-gnu/release/modality-emulator.exe]
+    expire_in: 1 week
