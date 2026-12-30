@@ -4,11 +4,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::compress::Compression;
 use crate::modality::KINDS;
-use crate::scu::Peer;
+use crate::scu::{Peer, Secret};
+use crate::tls::Protection;
 use crate::workflow::replace_file;
 
 const FILE: &str = "config.toml";
@@ -17,6 +19,9 @@ const FILE: &str = "config.toml";
 pub struct Config {
     /// Where storage commitment results and objects are received.
     pub listen_port: u16,
+    /// Who can deliver them, and whether encrypted.
+    #[serde(default)]
+    pub protection: Protection,
     /// Ask for the exams of today only, instead of any date.
     pub today_only: bool,
     pub stations: Vec<Station>,
@@ -63,6 +68,17 @@ pub struct Remote {
     pub printer: bool,
     /// Anything else needs a confirmation before an exam is sent to it.
     pub test_system: bool,
+    /// Encrypt the connections to it.
+    #[serde(default)]
+    pub tls: bool,
+    /// The user to name to it, or empty.
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: Secret,
+    /// As a PACS: send it compressed images, if it accepts them.
+    #[serde(default)]
+    pub compression: Option<Compression>,
 }
 
 impl Remote {
@@ -77,14 +93,23 @@ impl Remote {
             commitment: true,
             printer: false,
             test_system: true,
+            tls: false,
+            user: String::new(),
+            password: Secret::default(),
+            compression: None,
         }
     }
 
-    pub fn peer(&self) -> Peer {
+    /// `certificates` is the folder for `tls`.
+    pub fn peer(&self, certificates: &Path) -> Peer {
         Peer {
             ae_title: self.ae_title.clone(),
             host: self.host.clone(),
             port: self.port,
+            tls: self.tls.then(|| certificates.to_owned()),
+            user: self.user.clone(),
+            password: self.password.clone(),
+            compression: self.compression,
         }
     }
 }
@@ -102,6 +127,7 @@ impl Default for Config {
         };
         Config {
             listen_port: 11113,
+            protection: Protection::None,
             today_only: true,
             stations: KINDS.iter().map(|kind| station(kind.code)).collect(),
             peers: vec![Remote::new("RIS"), Remote::new("PACS")],
@@ -128,7 +154,12 @@ impl Config {
             contents => contents,
         };
         let config = contents.map_err(anyhow::Error::from).and_then(|contents| {
-            let config: Config = toml::from_str(&contents)?;
+            let config: Config = toml::from_str(&contents).map_err(|error| {
+                // its own text quotes the line, which may have a password
+                let before = error.span().and_then(|span| contents.get(..span.start));
+                let line = before.unwrap_or_default().matches('\n').count() + 1;
+                anyhow!("something is wrong or missing in or below line {line}")
+            })?;
             config.check()?;
             Ok(config)
         });
@@ -163,6 +194,10 @@ impl Config {
             check_ae_title(&peer.ae_title)?;
             ensure!(!peer.host.trim().is_empty(), "{name} needs a host");
             ensure!(peer.port != 0, "{name} needs a port");
+            ensure!(
+                peer.password == Secret::default() || !peer.user.is_empty(),
+                "{name} has a password, which needs a user"
+            );
         }
         let mut titles = HashSet::new();
         for station in &self.stations {
@@ -183,6 +218,11 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// The folder with the certificates, in the one of the settings. See `tls`.
+pub fn certificates(dir: &Path) -> PathBuf {
+    dir.join("tls")
 }
 
 /// Where the application keeps its settings and exams. MODALITY_EMULATOR_DIR overrides it.

@@ -1,5 +1,5 @@
 """A printer and a RIS that hears of available objects, made with pynetdicom: DCMTK has neither a
-colour printer nor the latter. Checks what it is sent against DICOM PS3.4, annexes H and R, and
+colour printer nor the latter. It also looks at who a peer says it is. Checks what it is sent against DICOM PS3.4, annexes H and R, and
 writes one line per message to standard output. Usage: scp.py PORT"""
 
 import sys
@@ -11,6 +11,7 @@ from pynetdicom.sop_class import (
     BasicColorPrintManagementMeta,
     BasicGrayscalePrintManagementMeta,
     InstanceAvailabilityNotification,
+    Verification,
 )
 
 FILM_SESSION, FILM_BOX = "1.2.840.10008.5.1.1.1", "1.2.840.10008.5.1.1.2"
@@ -110,11 +111,20 @@ def delete(event):
     return 0x0000
 
 
+def user(event):
+    """Asked only when the peer names a user. That user's password is their name, backwards."""
+    name, password = event.primary_field.decode(), event.secondary_field.decode()
+    known = event.user_id_type == 2 and password == name[::-1]
+    say("USER", name, "welcome" if known else "refused")
+    return known, None
+
+
 ae = AE("SCP")
 for service in (
     BasicGrayscalePrintManagementMeta,
     BasicColorPrintManagementMeta,
     InstanceAvailabilityNotification,
+    Verification,
 ):
     ae.add_supported_context(service)
 handlers = [
@@ -123,5 +133,6 @@ handlers = [
     (evt.EVT_N_GET, get),
     (evt.EVT_N_ACTION, act),
     (evt.EVT_N_DELETE, delete),
+    (evt.EVT_USER_ID, user),
 ]
 ae.start_server(("127.0.0.1", int(sys.argv[1])), evt_handlers=handlers)

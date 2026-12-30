@@ -1,9 +1,9 @@
 //! Outgoing services: what a modality asks of a RIS or PACS.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
@@ -13,15 +13,18 @@ use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
-use dicom_object::{FileMetaTable, open_file};
+use dicom_object::{FileMetaTable, OpenFileOptions, open_file};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
-use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
+use dicom_ul::association::client::ClientAssociationOptions;
+use serde::{Deserialize, Serialize};
 
+use crate::compress::{self, Compression};
 use crate::dimse::{
     Connection, Dataset, Operation, UNCOMPRESSED, association_error, decode_data, encode_data,
     request, response, u16_of,
 };
 use crate::scp::{Event, commitment};
+use crate::tls;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,19 +36,36 @@ const MAX_ANSWERS: usize = 16 * 1024 * 1024;
 /// Presentation context IDs are the odd numbers of one byte.
 const MAX_CONTEXTS: usize = 128;
 
+/// Text that must not appear in any message.
+#[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_empty() { "none" } else { "hidden" })
+    }
+}
+
 /// A remote DICOM system.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Peer {
     pub ae_title: String,
     pub host: String,
     pub port: u16,
+    /// The folder with the certificates, to encrypt the connection. See `tls`.
+    pub tls: Option<PathBuf>,
+    /// The user to name to it, or empty.
+    pub user: String,
+    pub password: Secret,
+    /// How to compress the images for it, if it accepts that.
+    pub compression: Option<Compression>,
 }
 
 /// A SOP class with the transfer syntaxes to propose for it.
 pub(crate) type Proposal = (String, Vec<String>);
-pub(crate) type Client = Connection<ClientAssociation<TcpStream>, TcpStream>;
 
-fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Client> {
+fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Connection> {
     connect_as(calling, peer, proposals, &[])
 }
 
@@ -55,7 +75,7 @@ pub(crate) fn connect_as(
     peer: &Peer,
     proposals: &[Proposal],
     received: &[Proposal],
-) -> Result<Client> {
+) -> Result<Connection> {
     let count = proposals.len() + received.len();
     ensure!(
         count <= MAX_CONTEXTS,
@@ -64,6 +84,8 @@ pub(crate) fn connect_as(
     let mut options = ClientAssociationOptions::new()
         .calling_ae_title(calling)
         .called_ae_title(peer.ae_title.as_str())
+        .username(peer.user.as_str())
+        .password(peer.password.0.as_str())
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(ANSWER_TIMEOUT)
         .write_timeout(ANSWER_TIMEOUT);
@@ -73,22 +95,27 @@ pub(crate) fn connect_as(
     for (sop_class, _) in received {
         options = options.with_role_selection(sop_class.clone(), false, true);
     }
-    let mut association = options
-        .establish((peer.host.as_str(), peer.port))
-        .map_err(association_error)
-        .with_context(|| {
-            format!(
-                "no association with {} at {}:{}",
-                peer.ae_title, peer.host, peer.port
-            )
-        })?;
-    // A message is several small writes; Nagle's algorithm would hold the later ones back.
-    association.inner_stream().set_nodelay(true)?;
-    Ok(Connection::new(association))
+    let address = (peer.host.as_str(), peer.port);
+    let connection = if let Some(folder) = &peer.tls {
+        let options = options
+            .tls_config(tls::client(folder)?)
+            .server_name(&peer.host);
+        let association = options.establish_tls(address).map_err(association_error);
+        let association =
+            association.map_err(|error| tls::explain(error, Some(&tls::certificate(folder))));
+        association.map(Connection::new)
+    } else {
+        let association = options.establish(address).map_err(association_error);
+        association.map(Connection::new)
+    };
+    connection.with_context(|| {
+        let Peer { host, port, .. } = peer;
+        format!("no association with {} at {host}:{port}", peer.ae_title)
+    })
 }
 
 /// An association for one service: its connection, presentation context and transfer syntax.
-pub(crate) type Link = (Client, u8, String);
+pub(crate) type Link = (Connection, u8, String);
 
 /// Connects for one service. Gives the presentation context and its transfer syntax too.
 pub(crate) fn connect_for(calling: &str, peer: &Peer, sop_class: &str) -> Result<Link> {
@@ -304,10 +331,7 @@ pub(crate) fn request_commitment(
         "the peer refused the storage commitment request with status {status:04X}H"
     );
     // Not longer: some archives wait for the release before they call back.
-    connection
-        .association
-        .inner_stream()
-        .set_read_timeout(Some(REPORT_TIMEOUT))?;
+    connection.association.set_read_timeout(REPORT_TIMEOUT)?;
     let (events, from) = (events.clone(), peer.ae_title.clone());
     thread::spawn(move || {
         if let Ok(Some(report)) = connection.receive() {
@@ -339,39 +363,61 @@ struct Header {
     transfer_syntax: String,
     /// Where the data set starts.
     offset: u64,
+    /// Only for an image that is not compressed yet, and that can be.
+    compression: Option<Compression>,
+    /// It is an image, but not one that can be compressed here.
+    unfit: bool,
 }
 
-fn read_header(path: &Path) -> Result<Header> {
+fn is_convertible(transfer_syntax: &str) -> bool {
+    matches!(
+        transfer_syntax,
+        uids::EXPLICIT_VR_LITTLE_ENDIAN | uids::IMPLICIT_VR_LITTLE_ENDIAN
+    )
+}
+
+fn read_header(path: &Path, compression: Option<Compression>) -> Result<Header> {
     let mut file = BufReader::new(File::open(path)?);
     file.seek(SeekFrom::Start(128))?;
     let meta = FileMetaTable::from_reader(&mut file).context("not a DICOM file")?;
-    Ok(Header {
+    let mut header = Header {
         sop_class: meta.media_storage_sop_class_uid().to_owned(),
         sop_instance: meta.media_storage_sop_instance_uid().to_owned(),
         transfer_syntax: meta.transfer_syntax().to_owned(),
         offset: file.stream_position()?,
-    })
-}
-
-/// Uncompressed files can be converted, so propose the file's own syntax first, then the others.
-/// Compressed files go as they are or not at all.
-fn proposal(header: &Header) -> Proposal {
-    let own = header.transfer_syntax.as_str();
-    let mut syntaxes = vec![own.to_owned()];
-    if matches!(
-        own,
-        uids::EXPLICIT_VR_LITTLE_ENDIAN | uids::IMPLICIT_VR_LITTLE_ENDIAN
-    ) {
-        for other in [
-            uids::EXPLICIT_VR_LITTLE_ENDIAN,
-            uids::IMPLICIT_VR_LITTLE_ENDIAN,
-        ] {
-            if other != own {
-                syntaxes.push(other.to_owned());
-            }
+        compression: None,
+        unfit: false,
+    };
+    if compression.is_some() && is_convertible(&header.transfer_syntax) {
+        let options = OpenFileOptions::new().read_until(tags::PIXEL_DATA);
+        let object = options.open_file(path)?;
+        if compress::applies(&object) {
+            header.compression = compression;
+        } else {
+            header.unfit = object.get(tags::ROWS).is_some();
         }
     }
-    (header.sop_class.clone(), syntaxes)
+    Ok(header)
+}
+
+impl Header {
+    /// What to propose for the file, the best first: compressed, if that is asked for, and as it
+    /// is. A compressed file goes as it is or not at all. Uncompressed ones can be converted.
+    fn proposals(&self) -> Vec<Proposal> {
+        let own = self.transfer_syntax.as_str();
+        let mut syntaxes = vec![own.to_owned()];
+        if is_convertible(own) {
+            let others = [
+                uids::EXPLICIT_VR_LITTLE_ENDIAN,
+                uids::IMPLICIT_VR_LITTLE_ENDIAN,
+            ];
+            syntaxes.extend(others.iter().filter(|o| **o != own).map(|&o| o.to_owned()));
+        }
+        // apart: of the syntaxes of one proposal the peer picks the one that it likes
+        let compressed = self.compression.map(|c| vec![c.uid().to_owned()]);
+        let proposals = compressed.into_iter().chain([syntaxes]);
+        proposals.map(|s| (self.sop_class.clone(), s)).collect()
+    }
 }
 
 /// The data set in the agreed transfer syntax: the file's own bytes when possible.
@@ -381,57 +427,104 @@ fn read_data_set(path: &Path, header: &Header, transfer_syntax: &str) -> Result<
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(header.offset))?;
         file.read_to_end(&mut bytes)?;
-    } else {
-        let syntax = TransferSyntaxRegistry
-            .get(transfer_syntax)
-            .with_context(|| format!("unknown transfer syntax {transfer_syntax}"))?;
-        open_file(path)?.write_dataset_with_ts(&mut bytes, syntax)?;
+        return Ok(bytes);
     }
+    let syntax = TransferSyntaxRegistry
+        .get(transfer_syntax)
+        .with_context(|| format!("unknown transfer syntax {transfer_syntax}"))?;
+    let mut object = open_file(path)?;
+    if let Some(compression) = header.compression.filter(|c| c.uid() == transfer_syntax) {
+        let compressed = compression.compress(&mut object);
+        compressed.with_context(|| format!("not compressed as {compression}"))?;
+    }
+    object.write_dataset_with_ts(&mut bytes, syntax)?;
     Ok(bytes)
 }
 
-/// The data set to send for a file, or why the peer cannot take it.
-fn prepare(connection: &Client, path: &Path, header: &Header, context_id: u8) -> Result<Vec<u8>> {
-    let (_, offered) = proposal(header);
-    let context = connection
-        .association
-        .presentation_contexts()
-        .iter()
-        .find(|c| c.id == context_id && offered.contains(&c.transfer_syntax))
-        .with_context(|| {
-            format!(
-                "the peer does not accept SOP class {} in transfer syntax {}",
-                header.sop_class, header.transfer_syntax
-            )
-        })?;
-    read_data_set(path, header, &context.transfer_syntax)
+/// What became of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    /// The DIMSE status.
+    pub status: u16,
+    /// Only for an image that was to be compressed.
+    pub compressed: Option<Compressed>,
 }
 
-/// C-STORE: sends files over one association. Gives the DIMSE status of each file, or why it was
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compressed {
+    Yes,
+    /// It went as it is: the peer does not accept this compression.
+    Refused,
+    /// It went as it is: such pixels cannot be compressed here.
+    Unfit,
+}
+
+impl Sent {
+    pub fn is_compressed(&self) -> bool {
+        self.compressed == Some(Compressed::Yes)
+    }
+}
+
+/// What to tell the user if images went to the peer uncompressed, although they were to be
+/// compressed.
+pub fn not_compressed(peer: &Peer, sent: &[Sent]) -> Option<String> {
+    let (compression, ae_title) = (peer.compression?, &peer.ae_title);
+    let reasons = [
+        (
+            Compressed::Refused,
+            format!("{ae_title} does not accept {compression}"),
+        ),
+        (
+            Compressed::Unfit,
+            format!("no {compression} for such pixels"),
+        ),
+    ];
+    let reasons = reasons.into_iter().filter_map(|(what, why)| {
+        let count = sent.iter().filter(|s| s.compressed == Some(what)).count();
+        (count > 0).then(|| format!("{why}, images sent uncompressed: {count}"))
+    });
+    let reasons: Vec<String> = reasons.collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// C-STORE: sends files over one association. Gives what became of each file, or why it was
 /// not sent, in the order of `files`. Fails as a whole only when there is no association.
-pub fn store<P: AsRef<Path>>(calling: &str, peer: &Peer, files: &[P]) -> Result<Vec<Result<u16>>> {
-    let headers: Vec<Result<Header>> = files.iter().map(|f| read_header(f.as_ref())).collect();
+pub fn store<P: AsRef<Path>>(calling: &str, peer: &Peer, files: &[P]) -> Result<Vec<Result<Sent>>> {
+    let header = |file: &P| read_header(file.as_ref(), peer.compression);
+    let headers: Vec<Result<Header>> = files.iter().map(header).collect();
     let mut proposals: Vec<Proposal> = Vec::new();
-    for proposal in headers.iter().flatten().map(proposal) {
+    for proposal in headers.iter().flatten().flat_map(Header::proposals) {
         if !proposals.contains(&proposal) {
             proposals.push(proposal);
         }
     }
     if proposals.is_empty() {
-        return Ok(headers.into_iter().map(|h| h.map(|_| 0)).collect());
+        let failures = headers.into_iter().filter_map(Result::err);
+        return Ok(failures.map(Err).collect());
     }
     let mut connection = Some(connect(calling, peer, &proposals)?);
     let mut results = Vec::with_capacity(files.len());
     for (path, header) in files.iter().zip(headers) {
-        let send = || -> Result<u16> {
+        let send = || -> Result<Sent> {
             let header = header?;
             let open = connection
                 .as_mut()
                 .context("not sent: the association was lost at an earlier file")?;
-            let index = proposals.iter().position(|p| *p == proposal(&header));
-            let index = index.context("this kind of file was not proposed")?;
-            let context_id = (2 * index + 1) as u8; // as numbered by ClientAssociationOptions
-            let data = prepare(open, path.as_ref(), &header, context_id)?;
+            let accepted = open.association.presentation_contexts();
+            let agreed = header.proposals().iter().find_map(|wanted| {
+                let index = proposals.iter().position(|p| p == wanted)?;
+                let id = (2 * index + 1) as u8; // as numbered by ClientAssociationOptions
+                let mut accepted = accepted.iter();
+                accepted.find(|c| c.id == id && wanted.1.contains(&c.transfer_syntax))
+            });
+            let agreed = agreed.with_context(|| {
+                format!(
+                    "the peer does not accept SOP class {} in transfer syntax {}",
+                    header.sop_class, header.transfer_syntax
+                )
+            })?;
+            let (context_id, syntax) = (agreed.id, agreed.transfer_syntax.clone());
+            let data = read_data_set(path.as_ref(), &header, &syntax)?;
             let command = request(
                 Operation::CStore,
                 open.next_message_id(),
@@ -439,7 +532,14 @@ pub fn store<P: AsRef<Path>>(calling: &str, peer: &Peer, files: &[P]) -> Result<
                 Some(&header.sop_instance),
             );
             match open.call(context_id, &command, Some(&data)) {
-                Ok(answer) => u16_of(&answer.command, tags::STATUS),
+                Ok(answer) => Ok(Sent {
+                    status: u16_of(&answer.command, tags::STATUS)?,
+                    compressed: match header.compression {
+                        Some(compression) if compression.uid() == syntax => Some(Compressed::Yes),
+                        Some(_) => Some(Compressed::Refused),
+                        None => header.unfit.then_some(Compressed::Unfit),
+                    },
+                }),
                 Err(error) => {
                     // A late answer would be taken for that of a later file, so stop here.
                     if let Some(lost) = connection.take() {

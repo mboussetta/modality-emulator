@@ -127,7 +127,7 @@ fn outcome(way: Way, retrieved: Result<Retrieved>) -> Result<String, String> {
         // which is what it says: the log has what arrived
         Way::Move => "sent here by the archive",
     };
-    let retrieved = retrieved.map_err(|error| format!("{error:#}"))?;
+    let retrieved = retrieved.map_err(|error| super::in_words(&error))?;
     let done = format!("{} {how}", objects(retrieved.done));
     if retrieved.failed == 0 {
         return Ok(done);
@@ -184,8 +184,9 @@ impl App {
             error: None,
         });
         let (round, station) = (self.search_round, station.to_owned());
+        let peer = self.peer(&archive);
         self.spawn(move |reporter| {
-            let (found, error) = look_up(&station, &archive.peer(), &queries);
+            let (found, error) = look_up(&station, &peer, &queries);
             // not what was looked for: that is about a patient
             let text = match &error {
                 Some(error) => format!("{station}: search on {}: {error}", archive.name),
@@ -237,7 +238,7 @@ impl App {
             self.take_retrieved(&study, Err(reason));
             return;
         }
-        let (name, archive) = (archive.name.clone(), archive.peer());
+        let (name, archive) = (archive.name.clone(), self.peer(&archive));
         self.copying.push(study.clone());
         if let Some(found) = self.study(&study) {
             found.busy = true;

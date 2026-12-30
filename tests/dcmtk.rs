@@ -16,8 +16,9 @@ use dicom_object::{FileMetaTableBuilder, open_file};
 use modality_emulator::archive::{self, Keys, Selection};
 use modality_emulator::modality::KINDS;
 use modality_emulator::print::{Printed, print};
-use modality_emulator::scp::Event;
-use modality_emulator::scu::{self, Query};
+use modality_emulator::scp::{Event, Listener};
+use modality_emulator::scu::{self, Peer, Query, Secret, Sent};
+use modality_emulator::tls::{self, Protection, Stranger};
 use modality_emulator::workflow::{Exam, unscheduled};
 
 fn run(program: &str, args: &[&str]) {
@@ -46,6 +47,17 @@ impl Server {
         Self::launch(|port| {
             let mut command = Command::new(format!("/usr/bin/{program}"));
             command.args(args).arg(port.to_string());
+            command
+        })
+    }
+
+    /// tests/scp.py checks what it gets, and says in `log` what that was.
+    fn pynetdicom(log: &Path) -> Self {
+        Self::launch(|port| {
+            let mut command = Command::new("python3");
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scp.py");
+            command.arg(script).arg(port.to_string());
+            command.stdout(std::fs::File::create(log).unwrap());
             command
         })
     }
@@ -185,7 +197,7 @@ fn we_store_to_dcmtk() {
     let server = Server::storescp(&to, &[]);
     let sent = ct(&from, "2.25.1");
     let results = scu::store("CT1", &peer("ARCHIVE", server.1), &[&sent]).unwrap();
-    assert_eq!(*results[0].as_ref().unwrap(), 0);
+    assert_eq!(results[0].as_ref().unwrap().status, 0);
     assert_eq!(
         *open_file(&sent).unwrap(),
         *open_file(only_file(&to)).unwrap()
@@ -200,7 +212,7 @@ fn we_convert_for_an_implicit_only_archive() {
     let server = Server::storescp(&to, &["+xi"]);
     let sent = ct(&from, "2.25.1");
     let results = scu::store("CT1", &peer("ARCHIVE", server.1), &[&sent]).unwrap();
-    assert_eq!(*results[0].as_ref().unwrap(), 0);
+    assert_eq!(results[0].as_ref().unwrap().status, 0);
     let kept = open_file(only_file(&to)).unwrap();
     assert_eq!(
         kept.meta().transfer_syntax(),
@@ -224,7 +236,7 @@ fn we_respect_a_small_pdu_size() {
     let server = Server::storescp(&to, &["-pdu", "4097"]);
     let sent = ct(&from, "2.25.1");
     let results = scu::store("CT1", &peer("ARCHIVE", server.1), &[&sent]).unwrap();
-    assert_eq!(*results[0].as_ref().unwrap(), 0);
+    assert_eq!(results[0].as_ref().unwrap().status, 0);
     assert_eq!(
         *open_file(&sent).unwrap(),
         *open_file(only_file(&to)).unwrap()
@@ -243,7 +255,10 @@ fn we_store_jpeg() {
         &["+e1", "+un", raw.to_str().unwrap(), jpeg.to_str().unwrap()],
     );
     let results = scu::store("CT1", &peer("CT1", listener.port()), &[&jpeg]).unwrap();
-    assert!(matches!(results[..], [Ok(0)]), "{results:?}");
+    assert!(
+        matches!(results[..], [Ok(Sent { status: 0, .. })]),
+        "{results:?}"
+    );
     let kept = only_file(&to);
     assert_eq!(data_set(&jpeg), data_set(&kept));
     let meta = open_file(&kept).unwrap().meta().clone();
@@ -322,7 +337,7 @@ fn we_find_and_retrieve_from_dcmtk() {
     let archive = peer("ARCHIVE", server.1);
     let files = [ct(&from, "2.25.1"), ct(&from, "2.25.2")];
     for result in scu::store("CT1", &archive, &files).unwrap() {
-        assert_eq!(result.unwrap(), 0);
+        assert_eq!(result.unwrap().status, 0);
     }
 
     let some = |text: &str| Some(text.to_owned());
@@ -419,19 +434,12 @@ fn we_print_on_a_dcmtk_printer() {
     assert_eq!((count("SP_"), count("HG_")), (1, 20), "{names:?}");
 }
 
-/// tests/scp.py checks what it gets, and says what that was.
 #[test]
 #[ignore = "needs pynetdicom"]
 fn pynetdicom_takes_our_prints_and_notifications() {
     let root = dir("py-scp");
     let log = root.join("log");
-    let server = Server::launch(|port| {
-        let mut command = Command::new("python3");
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scp.py");
-        command.arg(script).arg(port.to_string());
-        command.stdout(std::fs::File::create(&log).unwrap());
-        command
-    });
+    let server = Server::pynetdicom(&log);
     let scp = peer("SCP", server.1);
     let said = || {
         let lines = std::fs::read_to_string(&log).unwrap();
@@ -515,4 +523,136 @@ fn dcmtk_reads_our_dicomdir() {
             "DICOM/EXTRA",
         ],
     );
+}
+
+/// A folder with a certificate, and the options with which DCMTK uses it and trusts the other's.
+fn tls_folder(name: &str) -> std::path::PathBuf {
+    let folder = dir(name);
+    tls::listener(Protection::Tls, &folder).unwrap(); // makes the certificate
+    folder
+}
+
+fn tls_options(own: &Path, other: &Path) -> Vec<String> {
+    let path = |folder: &Path, file: &str| folder.join(file).to_str().unwrap().to_owned();
+    let (key, certificate) = (path(own, "key.pem"), path(own, "certificate.pem"));
+    let trusted = path(other, "certificate.pem");
+    vec!["+tls".into(), key, certificate, "+cf".into(), trusted]
+}
+
+/// Each asks for the certificate of the other, as the "mutual authentication" of the standard.
+#[test]
+#[ignore = "needs DCMTK"]
+fn we_store_to_dcmtk_over_tls() {
+    let (here, there, store) = (
+        tls_folder("tk-tls-out"),
+        tls_folder("tk-tls-scp"),
+        dir("tk-tls-store"),
+    );
+    let options = tls_options(&there, &here);
+    let options: Vec<_> = options.iter().map(String::as_str).collect();
+    let server = Server::storescp(&store, &options);
+    let archive = Peer {
+        tls: Some(here.clone()),
+        ..peer("ARCHIVE", server.1)
+    };
+    let error = scu::echo("CT1", &archive).unwrap_err();
+    tls::trust(&here, error.downcast_ref::<Stranger>().unwrap()).unwrap();
+    let sent = ct(&here, "2.25.1");
+    let results = scu::store("CT1", &archive, &[&sent]).unwrap();
+    assert_eq!(results[0].as_ref().unwrap().status, 0);
+    assert_eq!(data_set(&sent), data_set(&only_file(&store)));
+
+    // one that it does not know
+    let stranger = Peer {
+        tls: Some(tls_folder("tk-tls-stranger")),
+        ..archive
+    };
+    let error = scu::echo("CT1", &stranger).unwrap_err();
+    tls::trust(
+        stranger.tls.as_ref().unwrap(),
+        error.downcast_ref::<Stranger>().unwrap(),
+    )
+    .unwrap();
+    let said = format!("{:#}", scu::echo("CT1", &stranger).unwrap_err());
+    assert!(
+        said.contains("does not trust the certificate of this computer"),
+        "{said}"
+    );
+}
+
+#[test]
+#[ignore = "needs DCMTK"]
+fn dcmtk_stores_to_us_over_tls() {
+    let (here, there) = (tls_folder("tk-tls-in"), tls_folder("tk-tls-scu"));
+    std::fs::create_dir(here.join("trusted")).unwrap();
+    std::fs::copy(
+        there.join("certificate.pem"),
+        here.join("trusted/dcmtk.pem"),
+    )
+    .unwrap();
+    let sent = ct(&there, "2.25.1");
+    let options = tls_options(&there, &here);
+    for protection in [Protection::Tls, Protection::KnownOnly] {
+        let (sender, events) = std::sync::mpsc::channel();
+        let config = tls::listener(protection, &here).unwrap();
+        let received = here.join(format!("{protection:?}"));
+        let stations = vec!["CT1".into()];
+        let listener =
+            Listener::start(("127.0.0.1", 0), stations, received, sender, config).unwrap();
+        let port = listener.port().to_string();
+        // anybody may say who they are, but with -rsp storescu would insist on an answer, which
+        // dicom-ul cannot give
+        let user = ["-usr", "sim", "-pwd", "mis"];
+        let mut args: Vec<_> = options.iter().map(String::as_str).collect();
+        args.extend(user);
+        args.extend(["-aec", "CT1", "127.0.0.1", &port, sent.to_str().unwrap()]);
+        run("storescu", &args);
+        let Event::Stored { path, .. } = next(&events) else {
+            panic!()
+        };
+        assert_eq!(*open_file(&sent).unwrap(), *open_file(&path).unwrap());
+
+        // without a certificate
+        let output = Command::new("/usr/bin/echoscu")
+            .args(["+tla", "-ic", "-aec", "CT1", "127.0.0.1", &port])
+            .output()
+            .unwrap();
+        let known_only = protection == Protection::KnownOnly;
+        assert_eq!(output.status.success(), !known_only, "{output:?}");
+        assert_eq!(matches!(next(&events), Event::Failed { .. }), known_only);
+    }
+}
+
+#[test]
+#[ignore = "needs pynetdicom"]
+fn pynetdicom_checks_our_user() {
+    let log = dir("py-user").join("log");
+    let server = Server::pynetdicom(&log);
+    let mut scp = peer("SCP", server.1);
+    scu::echo("CT1", &scp).unwrap();
+    scp.user = "sim".into();
+    scp.password = Secret("mis".into());
+    scu::echo("CT1", &scp).unwrap();
+    scp.password = Secret("wrong".into());
+    let said = format!("{:#}", scu::echo("CT1", &scp).unwrap_err());
+    assert!(!said.contains("wrong"), "{said}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(log, "USER sim welcome\nUSER sim refused\n");
+}
+
+/// The first TLS profile of the standard, now retired. The TLS port of a new dcm4chee archive has it.
+#[test]
+#[ignore = "needs DCMTK"]
+fn outdated_ciphers_are_named_as_the_reason() {
+    let (here, there) = (tls_folder("tk-old-out"), tls_folder("tk-old-scp"));
+    let mut options = tls_options(&there, &here);
+    options.push("+pa".into());
+    let options: Vec<_> = options.iter().map(String::as_str).collect();
+    let server = Server::storescp(&dir("tk-old-store"), &options);
+    let archive = Peer {
+        tls: Some(here),
+        ..peer("ARCHIVE", server.1)
+    };
+    let said = format!("{:#}", scu::echo("CT1", &archive).unwrap_err());
+    assert!(said.contains("only what is out of use"), "{said}");
 }

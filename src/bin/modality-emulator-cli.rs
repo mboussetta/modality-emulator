@@ -2,27 +2,34 @@
 //! no names, patient IDs or birth dates.
 
 use std::collections::HashSet;
+use std::env::VarError;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use dicom_core::Tag;
 use dicom_dictionary_std::tags;
 use modality_emulator::archive::{self, Keys, Retrieved, Selection};
+use modality_emulator::compress::Compression;
+use modality_emulator::config;
 use modality_emulator::dimse::Dataset;
 use modality_emulator::print;
 use modality_emulator::scp::{Event, Listener};
-use modality_emulator::scu::{self, Peer, Query};
+use modality_emulator::scu::{self, Compressed, Peer, Query, Secret, Sent};
+use modality_emulator::tls::{self, Protection, Stranger};
 use modality_emulator::workflow::{Exam, ImageState, check_templates};
+use serde::Deserialize;
+use serde::de::value::{Error as Unknown, StrDeserializer};
 
 const USAGE: &str = "\
 Emulates DICOM imaging equipment, for testing a RIS or PACS. Use it with test systems only.
 
   modality-emulator-cli echo PEER [--station AE]
+  modality-emulator-cli trust PEER [--station AE]
   modality-emulator-cli worklist PEER [--station AE] [filters]
-  modality-emulator-cli store PEER FILE... [--station AE]
+  modality-emulator-cli store PEER FILE... [--compress HOW] [--station AE]
   modality-emulator-cli print PEER FILE... [--station AE]
   modality-emulator-cli query PEER [--patient-id ID] [--name NAME] [--accession N] [--date DATE]
                               [--modality CT] [--study UID [--series UID]] [--station AE]
@@ -33,15 +40,21 @@ Emulates DICOM imaging equipment, for testing a RIS or PACS. Use it with test sy
   modality-emulator-cli exam --worklist PEER [--mpps PEER] [--store PEER] [--commit PEER]
                              [--notify PEER] [--print PEER] [--export DIR]
                              [--station AE] [filters] [--discontinue]
-                             [--images N | --template PATH] [--no-reports]
+                             [--images N | --template PATH] [--no-reports] [--compress HOW]
                              [--listen PORT] [--timeout SECONDS] [--dir DIR]
 
-A PEER is written AE@host:port, such as PACS@192.0.2.10:11112.
+A PEER is written AE@host:port, such as PACS@192.0.2.10:11112, and AE@host:port/tls to encrypt the
+connection. Every command also takes --user NAME, to name a user to each PEER, with the password in
+the variable MODALITY_EMULATOR_PASSWORD if there is one. Without /tls anybody on the network can
+read both.
+
+With /tls a PEER needs a certificate that is known here. echo refuses an unknown one and shows its
+SHA-256: compare it with that of the system itself. Then trust accepts the one that it has now.
 
 exam runs the first exam of the worklist that matches, with synthetic objects of its modality (CT,
 MR, CR, DX, MG, IO, PX, RF, XA, US, IVUS, ECG, EPS, HD, NM, PT, ES, XC, OP, OPT, DOC; plain images
 for others): it changes that order and adds objects to that patient. Steps without a peer are left
-out. store and print send files as they are.
+out. store and print send files as they are; only --compress changes that.
 
 query lists the studies of an archive, or the series of the study that is given, or the objects of
 the series that is given. get copies objects over its own connection (C-GET); move has the archive
@@ -61,8 +74,11 @@ the files are kept until you delete them.
   --print PEER       print the images on this printer after the exam
   --export DIR       write the objects and a DICOMDIR to this new folder after the exam
   --discontinue      stop the exam after the images instead of completing it
+  --compress HOW     send images compressed without loss if the archive accepts that: rle,
+                     jpeg-lossless, jpeg-ls or jpeg-2000
   --listen PORT      where the archive can deliver the storage commitment result, or the objects of
-                     move
+                     move. PORT/tls is for encrypted connections, and PORT/mutual-tls for those of
+                     systems with a certificate that is known here
   --timeout SECONDS  how long to wait for that result (default 60)
   --dir DIR          where to keep the exams (default: exams), or what get and move copy (default:
                      received)
@@ -80,6 +96,7 @@ struct Args {
     options: Vec<(String, String)>,
 }
 
+const PASSWORD: &str = "MODALITY_EMULATOR_PASSWORD";
 const FLAGS: [&str; 3] = ["--any-station", "--discontinue", "--no-reports"];
 
 impl Args {
@@ -121,7 +138,43 @@ impl Args {
     }
 
     fn peer(&self, name: &str) -> Result<Option<Peer>> {
-        self.option(name).map(peer).transpose()
+        self.option(name)
+            .map(|text| self.complete(text))
+            .transpose()
+    }
+
+    /// A peer with what the options say about all of them.
+    fn complete(&self, text: &str) -> Result<Peer> {
+        let mut peer = peer(text)?;
+        if let Some(user) = self.own("--user") {
+            let password = match std::env::var(PASSWORD) {
+                Err(VarError::NotUnicode(_)) => bail!("{PASSWORD} is not text"),
+                password => password.unwrap_or_default(),
+            };
+            (peer.user, peer.password) = (user, Secret(password));
+        }
+        let how = self
+            .option("--compress")
+            .map(StrDeserializer::<Unknown>::new);
+        let how = how.map(Compression::deserialize).transpose();
+        peer.compression = how.context("--compress")?;
+        Ok(peer)
+    }
+
+    /// The port to listen on, and for which connections.
+    fn listen(&self) -> Result<Option<(u16, Protection)>> {
+        let parse = |text: &str| {
+            let (port, protection) = match text.split_once('/') {
+                None => (text, Protection::None),
+                Some((port, "tls")) => (port, Protection::Tls),
+                Some((port, "mutual-tls")) => (port, Protection::KnownOnly),
+                Some(_) => return None,
+            };
+            Some((port.parse().ok()?, protection))
+        };
+        let port = self.option("--listen").map(parse);
+        port.map(|port| port.context("--listen needs PORT, PORT/tls or PORT/mutual-tls"))
+            .transpose()
     }
 
     fn own(&self, name: &str) -> Option<String> {
@@ -148,8 +201,37 @@ impl Args {
     }
 }
 
+/// The folder with the certificates: the same as that of the desktop application.
+fn certificates() -> Result<PathBuf> {
+    Ok(config::certificates(&config::directory()?))
+}
+
+/// Listens for one station on every address of this computer.
+fn listener(
+    (port, protection): (u16, Protection),
+    station: &str,
+    dir: PathBuf,
+    events: Sender<Event>,
+) -> Result<Listener> {
+    let tls = match protection {
+        Protection::None => None,
+        _ => tls::listener(protection, &certificates()?)?,
+    };
+    Listener::start(
+        ("0.0.0.0", port),
+        vec![station.to_owned()],
+        dir,
+        events,
+        tls,
+    )
+}
+
 fn peer(text: &str) -> Result<Peer> {
-    let parts = text.split_once('@').and_then(|(ae_title, address)| {
+    let (address, tls) = match text.strip_suffix("/tls") {
+        Some(address) => (address, Some(certificates()?)),
+        None => (text, None),
+    };
+    let parts = address.split_once('@').and_then(|(ae_title, address)| {
         let (host, port) = address.rsplit_once(':')?;
         let port = port.parse().ok()?;
         // an IPv6 address has brackets here but not in the socket address
@@ -158,14 +240,17 @@ fn peer(text: &str) -> Result<Peer> {
             ae_title: ae_title.into(),
             host: host.into(),
             port,
+            tls,
+            ..Peer::default()
         })
     });
-    parts.with_context(|| format!("{text:?} is not of the form AE@host:port"))
+    parts.with_context(|| format!("{text:?} is not of the form AE@host:port or AE@host:port/tls"))
 }
 
 /// What to do, with every argument checked, so that wrong ones have no effect at all.
 enum Command {
     Echo(Peer, Args),
+    Trust(Peer, Args),
     Worklist(Peer, Args),
     Store(Peer, Args),
     Print(Peer, Args),
@@ -179,7 +264,7 @@ struct Retrieval {
     archive: Peer,
     what: Selection,
     /// Where the archive sends it, or none if it comes over the connection that asks.
-    listen: Option<u16>,
+    listen: Option<(u16, Protection)>,
     dir: PathBuf,
 }
 
@@ -197,7 +282,7 @@ struct ExamPlan {
     reports: bool,
     template: Option<PathBuf>,
     discontinue: bool,
-    listen: Option<u16>,
+    listen: Option<(u16, Protection)>,
     timeout: Duration,
     dir: PathBuf,
 }
@@ -212,8 +297,9 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
     ];
     const RETRIEVAL: [&str; 5] = ["--station", "--study", "--series", "--image", "--dir"];
     let name = args.next().context("no command")?;
-    let known: Vec<&str> = match name.as_str() {
-        "echo" | "store" | "print" => vec!["--station"],
+    let mut known: Vec<&str> = match name.as_str() {
+        "echo" | "trust" | "print" => vec!["--station"],
+        "store" => vec!["--station", "--compress"],
         "query" => vec![
             "--station",
             "--patient-id",
@@ -240,6 +326,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 "--images",
                 "--no-reports",
                 "--template",
+                "--compress",
                 "--discontinue",
                 "--listen",
                 "--timeout",
@@ -249,6 +336,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
         .concat(),
         _ => bail!("unknown command {name}"),
     };
+    known.push("--user");
     let mut args = Args::parse(args, &known)?;
     if name == "exam" {
         ensure!(
@@ -272,7 +360,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             reports: args.option("--no-reports").is_none(),
             template: args.option("--template").map(PathBuf::from),
             discontinue: args.option("--discontinue").is_some(),
-            listen: args.given("--listen")?,
+            listen: args.listen()?,
             timeout: Duration::from_secs(args.number("--timeout", 60)?.into()),
             dir: args.option("--dir").unwrap_or("exams").into(),
         };
@@ -292,6 +380,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             ("--notify", plan.notify.is_some(), true),
             ("--print", plan.print.is_some(), false),
             ("--export", plan.export.is_some(), false),
+            ("--compress", args.option("--compress").is_some(), true),
         ] {
             ensure!(!given || plan.images != Some(0), "{option} needs images");
             ensure!(
@@ -306,7 +395,11 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
         return Ok(Command::Exam(Box::new(plan)));
     }
     ensure!(!args.values.is_empty(), "{name} needs a PEER");
-    let peer = peer(&args.values.remove(0))?;
+    let address = args.values.remove(0);
+    let mut peer = args.complete(&address)?;
+    if name == "trust" && peer.tls.is_none() {
+        peer.tls = Some(certificates()?);
+    }
     let takes_files = matches!(name.as_str(), "store" | "print");
     ensure!(
         !takes_files || !args.values.is_empty(),
@@ -318,6 +411,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
     );
     Ok(match name.as_str() {
         "echo" => Command::Echo(peer, args),
+        "trust" => Command::Trust(peer, args),
         "store" => Command::Store(peer, args),
         "print" => Command::Print(peer, args),
         "query" => {
@@ -331,7 +425,9 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 series: args.own("--series"),
             };
             ensure!(
-                args.options.iter().any(|(option, _)| option != "--station"),
+                args.options
+                    .iter()
+                    .any(|(option, _)| option != "--station" && option != "--user"),
                 "query needs something to look for"
             );
             ensure!(
@@ -352,7 +448,7 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 what.image.is_none() || what.series.is_some(),
                 "--image needs --series"
             );
-            let listen = args.given("--listen")?;
+            let listen = args.listen()?;
             ensure!(
                 name == "get" || listen.is_some(),
                 "move needs --listen PORT, for the archive to connect to"
@@ -389,6 +485,7 @@ fn main() -> ExitCode {
         Command::Echo(peer, args) => {
             scu::echo(args.station(), &peer).map(|()| println!("echo: answered"))
         }
+        Command::Trust(peer, args) => trust(&peer, args.station()),
         Command::Worklist(peer, args) => worklist(&peer, &args),
         Command::Store(peer, args) => store(&peer, &args),
         Command::Print(peer, args) => {
@@ -405,6 +502,28 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Accepts the certificate that the peer has now, whoever has signed it.
+fn trust(peer: &Peer, station: &str) -> Result<()> {
+    // nobody has compared the certificate yet, so it does not get the password
+    let peer = &Peer {
+        user: String::new(),
+        ..peer.clone()
+    };
+    let folder = peer.tls.as_deref().context("no folder for certificates")?;
+    if let Err(error) = scu::echo(station, peer) {
+        let stranger = error.downcast_ref::<Stranger>();
+        let Some(stranger) = stranger else {
+            return Err(error);
+        };
+        tls::trust(folder, stranger)?;
+        println!("trusted: SHA-256 {}", stranger.fingerprint());
+        // it may still refuse this computer
+        scu::echo(station, peer)?;
+    }
+    println!("echo: answered");
+    Ok(())
 }
 
 fn value(object: Option<&Dataset>, tag: Tag) -> String {
@@ -454,10 +573,9 @@ fn retrieve(plan: &Retrieval) -> Result<()> {
         dir,
         ..
     } = plan;
-    let retrieved = if let Some(port) = plan.listen {
+    let retrieved = if let Some(listen) = plan.listen {
         let (events, received) = channel();
-        let stations = vec![station.clone()];
-        let _listener = Listener::start(("0.0.0.0", port), stations, dir.clone(), events)?;
+        let _listener = listener(listen, station, dir.clone(), events)?;
         let moved = archive::move_to(station, archive, what, station);
         let mut arrived = HashSet::new();
         for event in received.try_iter() {
@@ -524,8 +642,20 @@ fn store(peer: &Peer, args: &Args) -> Result<()> {
     let results = scu::store(args.station(), peer, &args.values)?;
     for (file, result) in args.values.iter().zip(results) {
         match result {
-            Ok(status) if scu::is_stored(status) => println!("{file}: stored, {status:04X}H"),
-            Ok(status) => {
+            Ok(Sent { status, compressed }) if scu::is_stored(status) => {
+                let how = match (peer.compression, compressed) {
+                    (Some(how), Some(Compressed::Yes)) => format!(" as {how}"),
+                    (Some(how), Some(Compressed::Refused)) => {
+                        format!(" uncompressed, for it does not accept {how}")
+                    }
+                    (Some(how), Some(Compressed::Unfit)) => {
+                        format!(" uncompressed, for there is no {how} for such pixels")
+                    }
+                    _ => String::new(),
+                };
+                println!("{file}: stored{how}, {status:04X}H");
+            }
+            Ok(Sent { status, .. }) => {
                 failed += 1;
                 println!("{file}: refused, {status:04X}H");
             }
@@ -548,14 +678,9 @@ fn exam(plan: &ExamPlan) -> Result<()> {
     // first, so that a port in use stops the exam before the RIS hears of it
     let _listener = plan
         .listen
-        .map(|port| {
-            let stations = vec![plan.station.clone()];
-            Listener::start(
-                ("0.0.0.0", port),
-                stations,
-                plan.dir.join("received"),
-                events.clone(),
-            )
+        .map(|listen| {
+            let dir = plan.dir.join("received");
+            listener(listen, &plan.station, dir, events.clone())
         })
         .transpose()?;
     if let Some(path) = &plan.template {
@@ -599,7 +724,16 @@ fn exam(plan: &ExamPlan) -> Result<()> {
     let mut stored = true;
     if let Some(archive) = &plan.store {
         match exam.store(archive) {
-            Ok(()) => println!("stored: {count} of {count}"),
+            Ok(sent) => {
+                println!("stored: {count} of {count}");
+                if let Some(how) = archive.compression {
+                    let compressed = sent.iter().filter(|s| s.is_compressed());
+                    println!("compressed: {} as {how}", compressed.count());
+                }
+                if let Some(why) = scu::not_compressed(archive, &sent) {
+                    println!("not compressed: {why}");
+                }
+            }
             Err(error) => {
                 stored = false;
                 eprintln!("storage failed: {error:#}");
@@ -750,6 +884,15 @@ mod tests {
             "exam --worklist A@h:1 --notify A@h:1",
             "exam --worklist A@h:1 --discontinue --images 0 --print A@h:1",
             "exam --worklist A@h:1 --export .",
+            "exam --worklist A@h:1 --compress rle",
+            "exam --worklist A@h:1 --listen 11113/ssl",
+            "exam --worklist A@h:1 --listen 99999/tls",
+            "store A@h:1 file --compress jpeg",
+            "echo A@h:1 --compress rle",
+            "echo A@h:1/ssl",
+            "echo A@h:1 --user",
+            "query A@h:1 --user somebody",
+            "trust",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -766,7 +909,7 @@ mod tests {
         };
         assert_eq!(
             (plan.images, plan.listen, plan.timeout.as_secs()),
-            (None, Some(11113), 60)
+            (None, Some((11113, Protection::None)), 60)
         );
         assert_eq!(plan.query.station.as_deref(), Some("CT1"));
         assert!(plan.mpps.is_none() && !plan.discontinue);
@@ -783,6 +926,26 @@ mod tests {
         };
         assert!(!plan.reports && plan.template == Some(".".into()));
     }
+
+    #[test]
+    fn protection_and_compression_are_asked_for() {
+        let line = "exam --worklist R@h:1 --store P@h:2/tls --compress jpeg-2000 --user me \
+                    --listen 11113/mutual-tls";
+        let Ok(Command::Exam(plan)) = parse(line) else {
+            panic!()
+        };
+        let archive = plan.store.unwrap();
+        assert!(archive.tls.unwrap().ends_with("tls") && plan.worklist.tls.is_none());
+        assert_eq!((archive.port, archive.user.as_str()), (2, "me"));
+        assert_eq!(plan.worklist.user, "me");
+        assert_eq!(archive.compression, Some(Compression::Jpeg2000));
+        assert_eq!(plan.listen, Some((11113, Protection::KnownOnly)));
+        let Ok(Command::Trust(peer, _)) = parse("trust P@[::1]:2") else {
+            panic!()
+        };
+        assert!(peer.tls.is_some());
+    }
+
     #[test]
     fn a_retrieval_goes_where_it_is_told() {
         let Ok(Command::Retrieve(plan)) = parse("get P@h:1 --study 1.2 --series 1.2.3") else {
@@ -796,7 +959,10 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!((plan.listen, &*plan.station), (Some(11113), "CT1"));
+        assert_eq!(
+            (plan.listen, &*plan.station),
+            (Some((11113, Protection::None)), "CT1")
+        );
         assert_eq!(plan.dir, PathBuf::from("x"));
     }
 }

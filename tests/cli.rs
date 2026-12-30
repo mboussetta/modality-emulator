@@ -8,7 +8,9 @@ use std::process::{Command, Output};
 use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::tags;
 use modality_emulator::dimse::{Operation, response};
+use modality_emulator::scp::{Event, Listener};
 use modality_emulator::scu;
+use modality_emulator::tls::{self, Protection};
 
 fn run(dir: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_modality-emulator-cli"))
@@ -147,4 +149,129 @@ fn files_are_stored_and_printed() {
     assert!(text.contains("stored, 0000H"), "{text}");
     let text = done(&run(&dir, &["print", &peer, &file]));
     assert_eq!(text, "printed: 1 images, films: 1\n");
+}
+
+/// Runs it with its own folder for settings and certificates, and with a password.
+fn run_as_somebody(dir: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_modality-emulator-cli"))
+        .args(arguments)
+        .current_dir(dir)
+        .env("MODALITY_EMULATOR_DIR", dir.join("settings"))
+        .env("MODALITY_EMULATOR_PASSWORD", "S3CRET")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_certificate_is_trusted_before_files_go_over_tls() {
+    let dir = dir("cli-tls");
+    let own = tls::listener(Protection::Tls, &dir.join("there")).unwrap();
+    let (sender, events) = std::sync::mpsc::channel();
+    let to = dir.join("stored");
+    let titles = vec!["PACS".into()];
+    let archive = Listener::start(("127.0.0.1", 0), titles, to.clone(), sender, own).unwrap();
+    let file = ct(&dir, "2.25.5").display().to_string();
+    let peer = format!("PACS@127.0.0.1:{}/tls", archive.port());
+    #[rustfmt::skip]
+    let arguments = ["store", &peer, &file, "--compress", "jpeg-2000", "--user", "somebody"];
+
+    let output = run_as_somebody(&dir, &arguments);
+    assert_eq!(output.status.code(), Some(1));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("SHA-256"), "{errors}");
+    let shown = done(&run_as_somebody(&dir, &["trust", &peer]));
+    let fingerprint = shown.lines().next().unwrap().rsplit(' ').next().unwrap();
+    assert!(errors.contains(fingerprint), "{errors}{shown}");
+    let again = done(&run_as_somebody(&dir, &["trust", &peer]));
+    assert_eq!(again, "echo: answered\n");
+
+    let text = done(&run_as_somebody(&dir, &arguments));
+    assert!(text.contains("stored as JPEG 2000, 0000H"), "{text}");
+    let stored = events
+        .try_iter()
+        .filter(|e| matches!(e, Event::Stored { .. }));
+    assert_eq!(stored.count(), 1);
+    for said in [&errors, &*shown, &*text] {
+        assert!(!said.contains("S3CRET"));
+    }
+}
+
+#[test]
+fn an_exam_says_what_was_compressed() {
+    let (port, _seen) = hospital(Hospital::default());
+    let dir = dir("cli-squeeze");
+    let peer = format!("PACS@127.0.0.1:{port}");
+    #[rustfmt::skip]
+    let arguments = [
+        "exam", "--station", "CT1", "--images", "2", "--worklist", &peer, "--store", &peer,
+        "--compress", "rle",
+    ];
+    let text = done(&run(&dir, &arguments));
+    for line in [
+        "stored: 3 of 3",
+        "compressed: 0 as RLE",
+        "not compressed: PACS does not accept RLE, images sent uncompressed: 2",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+}
+
+#[test]
+fn every_service_can_be_encrypted() {
+    let dir = dir("cli-tls-all");
+    let (port, seen) = hospital(Hospital {
+        tls: tls::listener(Protection::Tls, &dir.join("there")).unwrap(),
+        ..Hospital::default()
+    });
+    let peer = format!("PACS@127.0.0.1:{port}/tls");
+    done(&run_as_somebody(&dir, &["trust", &peer]));
+    operations(&seen);
+    let listen = format!("{}/tls", free_port());
+    #[rustfmt::skip]
+    let arguments = [
+        "exam", "--station", "CT1", "--images", "2", "--worklist", &peer, "--mpps", &peer,
+        "--store", &peer, "--notify", &peer, "--print", &peer, "--commit", &peer,
+        "--listen", &listen, "--user", "somebody",
+    ];
+    let text = done(&run_as_somebody(&dir, &arguments));
+    for line in [
+        "stored: 3 of 3",
+        "told of: 3",
+        "printed: 2",
+        "committed: 3 of 3",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let study = ["--station", "CT1", "--study", "2.25.901"];
+    done(&run_as_somebody(
+        &dir,
+        &[&["get", &peer][..], &study].concat(),
+    ));
+    let query = ["query", &peer, "--station", "CT1", "--accession", "OLD1"];
+    assert!(done(&run_as_somebody(&dir, &query)).contains("2.25.901"));
+    let seen = operations(&seen);
+    for operation in FULL.into_iter().chain([Operation::CGet as u16]) {
+        assert!(seen.contains(&operation), "{operation:04X}: {seen:04X?}");
+    }
+}
+
+/// Without a listener nobody could say what was committed, so the exam does not begin.
+#[test]
+fn an_exam_that_nobody_could_call_back_for_does_not_begin() {
+    let (port, seen) = hospital(Hospital::default());
+    let dir = dir("cli-nobody");
+    let peer = format!("PACS@127.0.0.1:{port}");
+    let listen = format!("{}/mutual-tls", free_port());
+    #[rustfmt::skip]
+    let arguments = [
+        "exam", "--station", "CT1", "--worklist", &peer, "--mpps", &peer, "--store", &peer,
+        "--commit", &peer, "--listen", &listen,
+    ];
+    let output = run_as_somebody(&dir, &arguments);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && errors.contains("no system is known yet"),
+        "{errors}"
+    );
+    assert!(operations(&seen).is_empty());
 }

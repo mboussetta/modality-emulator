@@ -17,6 +17,8 @@ use modality_emulator::dimse::{
 };
 use modality_emulator::scp::{Event, Listener};
 use modality_emulator::scu::Peer;
+use modality_emulator::tls::Protection;
+use rustls::ServerConfig;
 
 /// An empty directory of its own for each test.
 pub fn dir(name: &str) -> PathBuf {
@@ -31,14 +33,15 @@ pub fn peer(ae_title: &str, port: u16) -> Peer {
         ae_title: ae_title.into(),
         host: "127.0.0.1".into(),
         port,
+        ..Peer::default()
     }
 }
 
 /// A listener for the station CT1 on a free port.
 pub fn listener(dir: &Path) -> (Listener, Receiver<Event>) {
     let (sender, events) = channel();
-    let listener =
-        Listener::start(("127.0.0.1", 0), vec!["CT1".into()], dir.into(), sender).unwrap();
+    let stations = vec!["CT1".into()];
+    let listener = Listener::start(("127.0.0.1", 0), stations, dir.into(), sender, None).unwrap();
     (listener, events)
 }
 
@@ -98,8 +101,14 @@ pub type Reply = (Dataset, Option<Dataset>);
 pub fn fake_peer(
     answer: impl FnMut(&Dataset, Option<Dataset>) -> Vec<Reply> + Send + 'static,
 ) -> u16 {
-    let mut answer = answer;
-    raw_peer(move |command, data| {
+    secure_peer(None, answer)
+}
+
+fn secure_peer(
+    tls: Option<Arc<ServerConfig>>,
+    mut answer: impl FnMut(&Dataset, Option<Dataset>) -> Vec<Reply> + Send + 'static,
+) -> u16 {
+    raw_peer(tls, move |command, data| {
         let data = data.map(|d| decode_data(&d, SYNTAX).unwrap());
         let replies = answer(command, data).into_iter();
         let encode = |d: Dataset| encode_data(&d, SYNTAX).unwrap();
@@ -111,7 +120,7 @@ pub fn fake_peer(
 pub fn fake_archive(
     answer: impl Fn(&Dataset) -> Vec<(Dataset, Option<Vec<u8>>)> + Send + 'static,
 ) -> u16 {
-    raw_peer(move |command, _| answer(command))
+    raw_peer(None, move |command, _| answer(command))
 }
 
 const SYNTAX: &str = uids::IMPLICIT_VR_LITTLE_ENDIAN;
@@ -125,6 +134,7 @@ impl Negotiation for Consent {
 }
 
 fn raw_peer(
+    tls: Option<Arc<ServerConfig>>,
     mut answer: impl FnMut(&Dataset, Option<Vec<u8>>) -> Vec<(Dataset, Option<Vec<u8>>)>
     + Send
     + 'static,
@@ -155,10 +165,17 @@ fn raw_peer(
             ] {
                 options = options.with_abstract_syntax(class);
             }
-            let Ok(association) = options.establish(stream.unwrap()) else {
+            let stream = stream.unwrap();
+            let connection = match tls.clone() {
+                None => options.establish(stream).map(Connection::new),
+                Some(tls) => {
+                    let options = options.tls_config(tls);
+                    options.establish_tls(stream).map(Connection::new)
+                }
+            };
+            let Ok(mut connection) = connection else {
                 continue;
             };
-            let mut connection = Connection::new(association);
             while let Ok(Some(message)) = connection.receive() {
                 for (command, data) in answer(&message.command, message.data) {
                     // an object goes through the context of its own class
@@ -358,6 +375,7 @@ pub struct Hospital {
     pub lose_last: bool,
     /// Never says what became of a commitment request.
     pub silent: bool,
+    pub tls: Option<Arc<ServerConfig>>,
 }
 
 impl Default for Hospital {
@@ -372,6 +390,7 @@ impl Default for Hospital {
             status: |_| 0,
             lose_last: false,
             silent: false,
+            tls: None,
         }
     }
 }
@@ -379,8 +398,9 @@ impl Default for Hospital {
 /// A RIS and PACS in one. Reports the operations that it was asked for.
 pub fn hospital(hospital: Hospital) -> (u16, Receiver<u16>) {
     let (sender, seen) = channel();
+    let tls = hospital.tls.clone();
     let hospital = Arc::new(Mutex::new(hospital));
-    let port = fake_peer(move |command, data| {
+    let port = secure_peer(tls, move |command, data| {
         let hospital = hospital.lock().unwrap();
         let field = command_field(command).unwrap();
         if field >= 0x8000 {
@@ -434,15 +454,20 @@ pub fn hospital(hospital: Hospital) -> (u16, Receiver<u16>) {
     (port, seen)
 }
 
+/// A port that is free now.
+pub fn free_port() -> u16 {
+    let socket = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    socket.local_addr().unwrap().port()
+}
+
 pub fn config(port: u16) -> Config {
     let remote = |name: &str| Remote {
         port,
         ..Remote::new(name)
     };
-    // a port that is free now
-    let socket = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
     Config {
-        listen_port: socket.local_addr().unwrap().port(),
+        protection: Protection::None,
+        listen_port: free_port(),
         today_only: false,
         stations: ["CT", "ECG"]
             .map(|modality| Station {

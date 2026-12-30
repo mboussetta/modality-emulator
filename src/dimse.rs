@@ -1,8 +1,10 @@
 //! DIMSE messages (DICOM PS3.7): building commands, and moving messages over an association.
 
 use std::collections::VecDeque;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::marker::PhantomData;
+use std::net::TcpStream;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
@@ -15,7 +17,8 @@ use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom_ul::Pdu;
 use dicom_ul::association::{CloseSocket, SyncAssociation};
-use dicom_ul::pdu::{PDataValue, PDataValueType};
+use dicom_ul::pdu::{PDataValue, PDataValueType, PresentationContextNegotiated};
+use rustls::StreamOwned;
 
 pub type Dataset = InMemDicomObject;
 
@@ -229,6 +232,7 @@ pub(crate) fn association_error(error: dicom_ul::association::Error) -> anyhow::
         } => {
             anyhow!("the peer broke the association protocol")
         }
+        Error::TlsNotSupported => anyhow!("the peer uses TLS: turn TLS on here too"),
         error => anyhow!(error).context("no association"),
     }
 }
@@ -378,28 +382,91 @@ fn assemble(mut next: impl FnMut() -> Result<Option<PDataValue>>) -> Result<Opti
     }))
 }
 
+/// A connection of the network, encrypted or not.
+pub trait Socket: Read + Write + CloseSocket {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl Socket for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl<C> Socket for StreamOwned<C, TcpStream>
+where
+    StreamOwned<C, TcpStream>: Read + Write + CloseSocket,
+{
+    fn tcp(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+/// An association, whoever has asked for it and whatever it runs over.
+pub trait Association: Send {
+    fn send(&mut self, pdu: &Pdu) -> Result<()>;
+    fn receive(&mut self) -> Result<Pdu>;
+    fn presentation_contexts(&self) -> &[PresentationContextNegotiated];
+    fn peer_max_pdu_length(&self) -> u32;
+    fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()>;
+    fn release(self: Box<Self>) -> Result<()>;
+    fn abort(self: Box<Self>) -> Result<()>;
+}
+
+/// The type of the socket has to be part of this one, for the library leaves it open.
+struct Over<A, S>(A, PhantomData<fn() -> S>);
+
+impl<A: SyncAssociation<S> + Send, S: Socket> Association for Over<A, S> {
+    fn send(&mut self, pdu: &Pdu) -> Result<()> {
+        Ok(SyncAssociation::send(&mut self.0, pdu)?)
+    }
+
+    fn receive(&mut self) -> Result<Pdu> {
+        Ok(SyncAssociation::receive(&mut self.0)?)
+    }
+
+    fn presentation_contexts(&self) -> &[PresentationContextNegotiated] {
+        self.0.presentation_contexts()
+    }
+
+    fn peer_max_pdu_length(&self) -> u32 {
+        self.0.peer_max_pdu_length()
+    }
+
+    fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.0.inner_stream().tcp().set_read_timeout(Some(timeout))
+    }
+
+    fn release(self: Box<Self>) -> Result<()> {
+        Ok(SyncAssociation::release(self.0)?)
+    }
+
+    fn abort(self: Box<Self>) -> Result<()> {
+        Ok(SyncAssociation::abort(self.0)?)
+    }
+}
+
 /// Sends and receives whole messages over an association.
-pub struct Connection<A, S> {
-    pub association: A,
+pub struct Connection {
+    pub association: Box<dyn Association>,
     received: VecDeque<PDataValue>,
     /// Requests of the peer that came while waiting for an answer.
     early: VecDeque<Message>,
     last_message_id: u16,
-    socket: PhantomData<S>,
 }
 
-impl<A, S> Connection<A, S>
-where
-    A: SyncAssociation<S>,
-    S: Read + Write + CloseSocket,
-{
-    pub fn new(association: A) -> Self {
+impl Connection {
+    pub fn new<S: Socket + 'static>(
+        mut association: impl SyncAssociation<S> + Send + 'static,
+    ) -> Self {
+        // A message is several small writes; Nagle's algorithm would hold the later ones back.
+        // Without this it is slow, but it works.
+        let _ = association.inner_stream().tcp().set_nodelay(true);
         Connection {
-            association,
+            association: Box::new(Over(association, PhantomData)),
             received: VecDeque::new(),
             early: VecDeque::new(),
             last_message_id: 0,
-            socket: PhantomData,
         }
     }
 
@@ -421,7 +488,7 @@ where
                 let pdu = Pdu::PData {
                     data: vec![fragment],
                 };
-                SyncAssociation::send(&mut self.association, &pdu).context("could not send")?;
+                self.association.send(&pdu).context("could not send")?;
             }
         }
         Ok(())
@@ -454,7 +521,7 @@ where
                 if let Some(fragment) = received.pop_front() {
                     return Ok(Some(fragment));
                 }
-                match SyncAssociation::receive(association).context("connection lost")? {
+                match association.receive().context("connection lost")? {
                     Pdu::PData { data } => received.extend(data),
                     Pdu::ReleaseRQ => return Ok(None),
                     Pdu::AbortRQ { source } => {

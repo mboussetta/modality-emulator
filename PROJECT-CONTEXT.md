@@ -1,6 +1,6 @@
 # PROJECT-CONTEXT: DICOM Modality Emulator
 
-Last refreshed: 2026-12-30 (phase 5 complete). Update this file when the architecture or commands change.
+Last refreshed: 2026-12-30 (phase 6 complete). Update this file when the architecture or commands change.
 
 ## What it is
 
@@ -8,7 +8,7 @@ A desktop application for Linux and Windows that behaves like DICOM imaging equi
 network. It is meant for testing RIS, PACS and CVIS systems without a real scanner.
 It is a test tool, not a medical device: everything it generates is synthetic.
 
-**Status: phases 0 to 5 complete.** The application and the command-line program run full exams for the
+**Status: phases 0 to 6 complete.** The application and the command-line program run full exams for the
 22 kinds of equipment in `KINDS` (`src/modality/mod.rs`), or send the user's own files.
 
 ## Stack
@@ -18,6 +18,9 @@ It is a test tool, not a medical device: everything it generates is synthetic.
   rendering, which matters on VMs and remote desktops.
 - dicom-rs (`dicom-object`, `dicom-ul`) for objects and associations. Threads and channels;
   no async runtime, no database.
+- TLS: rustls with ring, which also builds for Windows with MinGW alone; rcgen makes the certificate.
+- Compression: RLE and JPEG Lossless are written here; JPEG-LS and JPEG 2000 come from `pure_jpegls` and
+  `pure_jpeg2k`, which are pure Rust.
 
 ## Architecture
 
@@ -36,10 +39,13 @@ It is a test tool, not a medical device: everything it generates is synthetic.
 | `src/modality/replay.rs` | Sends the user's own files: cleans them of their patient, or refuses | exists |
 | `src/dimse.rs` | C-* and N-* commands; whole messages over an association | exists |
 | `src/scu.rs` | Outgoing services: echo, store, worklist, MPPS, storage commitment | exists |
+| `src/tls.rs` | Certificates: that of this computer, and who is trusted | exists |
+| `src/compress.rs` | Images compressed without loss, just before they are sent | exists |
 | `src/archive.rs` | Query/Retrieve: C-FIND, C-GET, C-MOVE | exists |
 | `src/print.rs` | Basic Print Management, and images as a printer takes them | exists |
 | `src/media.rs` | A folder with a DICOMDIR | exists |
 | `src/scp.rs` | Listener: echo, store, commitment results | exists |
+| `vendor/dicom-ul/` | dicom-ul 0.10.1 with one fix, explained in its `Cargo.toml`: a peer that hung up early kept a thread of the listener busy for ever. Remove it once a release has the fix | exists |
 
 To add a modality: write its `make` function and add a line to `KINDS` in `src/modality/mod.rs`. The
 settings, the window, the SIMULATED test and `tests/dciodvfy.sh` take it from there; what is special
@@ -62,6 +68,16 @@ Known limits, to lift when a need shows up:
 
 - Names in a data set that switches character sets (ISO 2022, several values in 0008,0005) are an
   error: dicom-rs reads only the first set and would garble them. Single sets, UTF-8 included, work.
+- TLS needs 1.3, or 1.2 with ECDHE and AES-GCM: rustls has no AES-CBC. The certificate made here is ECDSA, for ring
+  makes no RSA keys: who calls back needs an ECDSA cipher suite. No post-quantum key exchange, for ring has none. The listener
+  has one protection for all, reads its certificates when it starts, and cannot answer a user identity
+  (dicom-ul cannot). A new dcm4chee has outdated ciphers on its TLS port: `run.sh` changes them.
+- Images with data outside of the stored bits (old overlays) are not sent when compression is on.
+- DCMTK cannot read JPEG-LS whose precision needs fewer bytes than the samples have, so images of 8 bits
+  allocated are written with 8 bits, and those of 16 with at least 9.
+- Compression takes two of the 128 contexts of an association for each class: a `store` of more than 64 classes
+  at once cannot use it.
+- Compression with loss comes only from templates that have it.
 - `scu` cannot cancel a query (C-CANCEL); a worklist answer stops at 10 000 items.
 - Query/Retrieve uses the Study Root model only. C-GET proposes only uncompressed syntaxes, and 127 of the
   storage classes: an association has no room for more. C-MOVE has neither limit.
@@ -84,7 +100,7 @@ Out of scope: DICOMweb, UPS, fault injection.
 ```sh
 cargo run                                      # start the app
 cargo test
-cargo test -- --include-ignored                # also with DCMTK, from /usr/bin, and pynetdicom
+cargo test -- --include-ignored                # also with DCMTK and OpenJPEG, from /usr/bin, and pynetdicom
 tests/dcm4chee/run.sh                          # full exams against dcm4chee in Docker; not in CI
 tests/dciodvfy.sh                              # every modality against dciodvfy, in Docker; not in CI
 cargo clippy --all-targets -- -D warnings
@@ -111,6 +127,9 @@ CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two 
   copying from a peer that is not a test system; it starts on Cancel. Enter never prints: film costs money. Settings save themselves and have an undo.
 - Objects are sent and stored as the bytes they came in. They are re-encoded only between Explicit
   and Implicit VR Little Endian, when the peer picks the other one.
+- **Secrets:** a password is a `Secret`, which does not show itself in logs, and the command line takes it from the
+  environment only. Files with keys and settings are for their owner only (0600). Whatever is wrong with a
+  certificate, it is refused until the user trusts that very one, by its SHA-256.
 - The listener is open to the network: treat what arrives as hostile (sizes, UIDs used as file names).
 - An answer that is lost is not a refusal: the peer may have done what it was told. Save what was sent
   before sending it, and only repeat the same.
@@ -118,6 +137,7 @@ CI (`.gitlab-ci.yml`) runs all of these on Linux except `cargo run` and the two 
 
 ## Domain terms
 
+- **Stranger:** a peer whose certificate is not trusted yet.
 - **Kind:** a type of equipment, by its DICOM modality code where it has one.
 - **Template:** a DICOM file of the user that a station sends in place of what it would make.
 - **Station:** one emulated device, a modality type plus its own AE title.

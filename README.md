@@ -9,9 +9,10 @@ images to a production system.
 
 ## Status
 
-Phases 0 to 5 are complete; phase 6 is next. The application and the command-line program run full
+Phases 0 to 6 are complete; phase 7 is next. The application and the command-line program run full
 exams (worklist, MPPS, storage, storage commitment) for 22 kinds of equipment. They also find and copy
-studies of an archive, tell a RIS what is available, print, and write a folder for a CD. They are tested
+studies of an archive, tell a RIS what is available, print, and write a folder for a CD. Connections can be
+encrypted, and images compressed without loss. They are tested
 against DCMTK, dcm4chee and pynetdicom, and the objects pass `dciodvfy`, with one exception for OPT
 that `tests/dciodvfy.sh` explains. The screens have been checked on Linux only.
 
@@ -23,8 +24,8 @@ that `tests/dciodvfy.sh` explains. The screens have been checked on Linux only.
 | 3 | User interface, first modalities | 12 of 12 |
 | 4 | All modalities | 15 of 15 |
 | 5 | Further services | 4 of 4 |
-| 6 | Security and compression | 0 of 3 |
-| 7 | Release | 0 of 4 |
+| 6 | Security and compression | 3 of 3 |
+| 7 | Release | 0 of 5 |
 
 ## What it emulates
 
@@ -77,7 +78,7 @@ Needs Rust 1.95 or later.
 ```sh
 cargo run               # start the application
 cargo test              # run the tests
-cargo test -- --include-ignored   # also exchange messages with DCMTK (needs it in /usr/bin)
+cargo test -- --include-ignored   # also with DCMTK and OpenJPEG (needs them in /usr/bin)
                                   # and pynetdicom (needs it in Python 3)
 tests/dcm4chee/run.sh   # full exams against a dcm4chee in Docker; "run.sh down" removes it
 tests/dciodvfy.sh       # check the objects of every modality with dciodvfy, in Docker
@@ -107,6 +108,8 @@ Settings from an earlier version keep their stations: add each new kind with one
 | Look for any study | 1: **Archive**; then type and press Enter |
 | Print an exam | 1: **Print** |
 | Write an exam and its DICOMDIR to a folder | 1: **Export** |
+| Encrypt the connection to a system | 2 in the settings: its **TLS** box, **Trust** |
+| Send images compressed | 2 in the settings: its **Compression**, the kind |
 | Turn the reports of a station off | 2: **Settings**, its **Report** box |
 | Send your own files from a station | 2: **Settings**, its last field; then paste the path |
 
@@ -130,10 +133,52 @@ Settings from an earlier version keep their stations: add each new kind with one
 - **Export** writes a new folder in `exports`, with a DICOMDIR, as on the CD that a patient gets. The exam
   says where. Copy what is in it to the top of a CD or USB stick. The files have the patient of the exam.
   Your own radiotherapy plans, presentation states and the like cannot be exported, nor an exam with one.
-- Tick **Availability (RIS)** for a RIS that wants to know which objects the archive has (Instance
+- Tick **Notify** for a RIS that wants to know which objects the archive has (Instance
   Availability Notification). The exam then tells it after the storage.
 - A station that sends your own files has "(files)" next to its kind.
 - The log has states and UIDs, never a patient's name or ID.
+
+### Encryption, users and compression
+
+Each system in the settings has these three. All are off until you turn them on.
+
+- **TLS** encrypts the connection. Ticking it tests the connection at once. A certificate that is not known
+  here is refused, and shown by its SHA-256. **Compare it with that of the system itself** before you press
+  **Trust**: whoever is between you and that system could show you their own.
+- A system may want to know this computer too (mutual authentication). Give it the certificate file that the
+  settings name. The program makes it at the first use of TLS, valid for ten years.
+- The list next to the port of this computer sets what may connect to it: anybody, anybody over **TLS**, or
+  **TLS, from trusted systems only**. A system may use another certificate when it calls than when it is
+  called: then put that one in the `trusted` folder.
+- The port takes either encrypted connections or plain ones, not both. If a system calls back over TLS, with
+  commitment results for example, set the port to TLS; systems without TLS cannot call back then.
+- To stop trusting a system, delete its file in the `trusted` folder and restart.
+- **User** and **Password** go to the system with every connection. Without TLS, anybody on the network can read
+  them. The password is also **readable in the settings file**, which only your account can open on Linux:
+  use an account made for testing.
+- **Compression** sends images as RLE, JPEG Lossless, JPEG-LS or JPEG 2000, always without loss. If the
+  system does not accept that kind, the images go uncompressed and the exam says so. Files on this computer
+  stay uncompressed, and your own files that are already compressed go as they are.
+  Your own images may have pixels that these kinds cannot hold, such as 32 bits: those go uncompressed too, and
+  the exam says how many. Images with something outside of the stored bits, such as an old overlay, are **not
+  sent**, for compression would lose it.
+
+To use certificates of your organisation, put these files in the `tls` folder of the settings, and restart:
+
+| File | What it is |
+|---|---|
+| `certificate.pem`, `key.pem` | the certificate of this computer, followed by any that vouch for it, and its key without a password |
+| `authorities/` | certificates of authorities: every system with a certificate that they signed is trusted. When this computer connects, it must be for the host name in the settings |
+| `trusted/` | certificates of single systems |
+
+TLS 1.3 is needed, or TLS 1.2 with ECDHE and AES-GCM. The certificate that this program makes has an ECDSA
+key: a system that calls back needs a cipher suite for that, such as
+`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`. Old devices that only have AES-CBC cannot connect, nor can the TLS
+port of a new dcm4chee until you change its cipher suites. This computer does not check the users that others
+name when they connect, and does not answer a system that insists on a reply to that. Kerberos, SAML and JWT
+are not supported.
+
+### Where the files are
 
 Settings, exams and received objects are in `~/.local/share/modality-emulator` on Linux and
 `%LOCALAPPDATA%\modality-emulator` on Windows. Set `MODALITY_EMULATOR_DIR` to use another folder. The
@@ -159,7 +204,8 @@ commit to keeping them. If the images cannot be stored, the exam is still comple
 order does not stay in progress, but the exit code is 1. The same goes for a printer or a RIS that refuses its
 part: the rest is still done, and the last line names what failed.
 
-- A peer is written `AE@host:port`. Steps without a peer are left out.
+- A peer is written `AE@host:port`, or `AE@host:port/tls` to encrypt the connection. Steps without a peer are
+  left out.
 - `--station` is the emulator's AE title (default `MODALITY`). Only the exams scheduled for it are
   taken, unless you add `--any-station`.
 - `--images` sets how many images to make. By default it is what the [usual exam](#what-it-emulates)
@@ -170,6 +216,11 @@ part: the rest is still done, and the last line names what failed.
 - `--discontinue` stops the exam instead of completing it.
 - For `--commit`, the archive must know the station's AE title, address and `--listen` port, unless it
   answers on the same association.
+- `--listen 11113/tls` takes encrypted connections only, and `--listen 11113/mutual-tls` those of trusted
+  systems only.
+- `--compress jpeg-ls` sends the images compressed (also `rle`, `jpeg-lossless`, `jpeg-2000`), and the output says
+  how many were.
+- `--user NAME` names a user to every peer, with the password in the variable `MODALITY_EMULATOR_PASSWORD`.
 - `--notify` tells a RIS which objects the archive has, `--print` prints the images, and `--export` writes
   them with a DICOMDIR to a new folder.
 
@@ -177,8 +228,10 @@ More commands do a single step:
 
 ```sh
 modality-emulator-cli echo PACS@192.0.2.20:11112 --station CT1
+modality-emulator-cli echo PACS@192.0.2.20:2762/tls     # refused, but shows the SHA-256: compare it
+modality-emulator-cli trust PACS@192.0.2.20:2762/tls    # accepts the certificate from now on
 modality-emulator-cli worklist RIS@192.0.2.10:11112 --station CT1
-modality-emulator-cli store PACS@192.0.2.20:11112 image.dcm --station CT1    # sends files as they are
+modality-emulator-cli store PACS@192.0.2.20:11112 image.dcm --station CT1    # as they are, unless with --compress
 modality-emulator-cli print PRINTER@192.0.2.30:104 image.dcm --station CT1    # prints them as they are
 modality-emulator-cli query PACS@192.0.2.20:11112 --patient-id SIM-0001 --station CT1
 modality-emulator-cli get PACS@192.0.2.20:11112 --study 1.2.3 --station CT1
@@ -269,9 +322,9 @@ A box is ticked only once the task has been verified, not when its code is writt
 
 ### Phase 6: Security and compression
 
-- [ ] TLS, including mutual authentication
-- [ ] User identity
-- [ ] More compressed transfer syntaxes
+- [x] TLS, including mutual authentication
+- [x] User identity
+- [x] More compressed transfer syntaxes
 
 ### Phase 7: Release
 
@@ -279,6 +332,7 @@ A box is ticked only once the task has been verified, not when its code is writt
 - [ ] Windows installer (MSI)
 - [ ] User guide
 - [ ] DICOM conformance statement
+- [ ] Licences of the libraries, shipped with the programs
 
 Out of scope: DICOMweb, UPS and fault injection.
 

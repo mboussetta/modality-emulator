@@ -257,8 +257,7 @@ pub fn move_to(
     let keys = what.keys()?;
     let class = uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE;
     let (mut connection, context_id, syntax) = connect_for(calling, archive, class)?;
-    let socket = connection.association.inner_stream();
-    socket.set_read_timeout(Some(MOVE_TIMEOUT))?;
+    connection.association.set_read_timeout(MOVE_TIMEOUT)?;
     let mut command = request(Operation::CMove, connection.next_message_id(), class, None);
     command.put(DataElement::new(
         tags::MOVE_DESTINATION,

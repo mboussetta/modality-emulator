@@ -16,18 +16,18 @@ use dicom_object::FileMetaTableBuilder;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::Pdu;
 use dicom_ul::association::Association;
-use dicom_ul::association::server::{
-    AccessControl, Negotiation, ServerAssociation, ServerAssociationOptions,
-};
+use dicom_ul::association::server::{AccessControl, Negotiation, ServerAssociationOptions};
 use dicom_ul::pdu::{
     AssociationRJServiceUserReason, PresentationContextNegotiated, PresentationContextResultReason,
     RequestorRoles, UserIdentity,
 };
+use rustls::ServerConfig;
 
 use crate::dimse::{
     Connection, Message, Operation, RESPONSE, association_error, command_field, decode_data,
     response, u16_of, uid_of,
 };
+use crate::tls;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // ponytail: the timeout is per read, so a hostile peer that trickles bytes keeps its place.
@@ -78,12 +78,14 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Listens for associations addressed to one of `ae_titles` and stores files in `dir`.
+    /// Listens for associations addressed to one of `ae_titles` and stores files in `dir`. With
+    /// `tls`, which comes from `tls::listener`, encrypted ones only.
     pub fn start(
         address: impl ToSocketAddrs,
         ae_titles: Vec<String>,
         dir: PathBuf,
         events: Sender<Event>,
+        tls: Option<Arc<ServerConfig>>,
     ) -> Result<Self> {
         fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let socket = TcpListener::bind(address).context("cannot listen")?;
@@ -92,7 +94,7 @@ impl Listener {
         let stop = stopping.clone();
         let thread = thread::spawn(move || {
             // each connection holds a clone while it is open
-            let shared = Arc::new((ae_titles, dir));
+            let shared = Arc::new((ae_titles, dir, tls));
             for stream in socket.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -117,9 +119,18 @@ impl Listener {
                 }
                 let shared = shared.clone();
                 thread::spawn(move || {
-                    let (ae_titles, dir) = &*shared;
+                    let (ae_titles, dir, tls) = &*shared;
                     let mut from = None;
-                    if let Err(error) = serve(stream, ae_titles, dir, &events, &mut from) {
+                    let accepted = accept(stream, ae_titles, tls.as_ref(), &mut from);
+                    let served = accepted.and_then(|connection| {
+                        serve(
+                            connection,
+                            from.as_deref().unwrap_or_default(),
+                            dir,
+                            &events,
+                        )
+                    });
+                    if let Err(error) = served {
                         let error = format!("{error:#}");
                         let _ = events.send(Event::Failed { from, error });
                     }
@@ -230,14 +241,13 @@ fn is_storage(sop_class: &str) -> bool {
     class.is_some_and(|class| STORAGE_CLASSES.contains(&class))
 }
 
-fn serve(
+/// Sets up the association. Gives `from` its AE title.
+fn accept(
     stream: TcpStream,
     ae_titles: &[String],
-    dir: &Path,
-    events: &Sender<Event>,
+    config: Option<&Arc<ServerConfig>>,
     from: &mut Option<String>,
-) -> Result<()> {
-    stream.set_nodelay(true)?;
+) -> Result<Connection> {
     let mut options = ServerAssociationOptions::new()
         .ae_access_control(Stations(ae_titles))
         .read_timeout(IDLE_TIMEOUT)
@@ -252,12 +262,25 @@ fn serve(
     for syntax in TransferSyntaxRegistry.iter() {
         options = options.with_transfer_syntax(syntax.uid());
     }
-    let association = options.establish(stream).map_err(association_error)?;
-    let peer: String = association.peer_ae_title().trim().to_owned();
-    let peer = peer.replace(char::is_control, "?"); // it goes into logs
-    *from = Some(peer.clone());
-    let mut connection = Connection::new(association);
-    let result = answer(&mut connection, &peer, dir, events);
+    let mut known = |association: &dyn Association| {
+        let peer = association.peer_ae_title().trim();
+        *from = Some(peer.replace(char::is_control, "?")); // it goes into logs
+    };
+    if let Some(config) = config {
+        let options = options.tls_config(config.clone());
+        let association = options.establish_tls(stream).map_err(association_error);
+        let association = association.map_err(|error| tls::explain(error, None))?;
+        known(&association);
+        Ok(Connection::new(association))
+    } else {
+        let association = options.establish(stream).map_err(association_error)?;
+        known(&association);
+        Ok(Connection::new(association))
+    }
+}
+
+fn serve(mut connection: Connection, peer: &str, dir: &Path, events: &Sender<Event>) -> Result<()> {
+    let result = answer(&mut connection, peer, dir, events);
     if result.is_err() {
         // the connection may be gone already
         let _ = connection.association.abort();
@@ -266,7 +289,7 @@ fn serve(
 }
 
 fn answer(
-    connection: &mut Connection<ServerAssociation<TcpStream>, TcpStream>,
+    connection: &mut Connection,
     peer: &str,
     dir: &Path,
     events: &Sender<Event>,

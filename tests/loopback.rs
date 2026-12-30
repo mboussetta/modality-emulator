@@ -9,16 +9,15 @@ use std::time::{Duration, Instant};
 use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::open_file;
-use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
+use dicom_ul::association::client::ClientAssociationOptions;
 use dicom_ul::association::server::ServerAssociationOptions;
+use modality_emulator::compress::Compression;
 use modality_emulator::dimse::{Connection, Operation, request, response, u16_of};
 use modality_emulator::scp::{Event, Listener};
-use modality_emulator::scu;
-
-type Client = Connection<ClientAssociation<TcpStream>, TcpStream>;
+use modality_emulator::scu::{self, Compressed, Peer, Sent};
 
 /// For messages that `scu` would not send.
-fn connect(listener: &Listener, sop_class: &str) -> Client {
+fn connect(listener: &Listener, sop_class: &str) -> Connection {
     let association = ClientAssociationOptions::new()
         .with_abstract_syntax(sop_class)
         .called_ae_title("CT1")
@@ -57,7 +56,7 @@ fn stored_file_is_identical_to_the_one_sent() {
     let (listener, events) = listener(&to);
     let sent = ct(&from, "2.25.1");
     let results = scu::store("PACS", &peer("CT1", listener.port()), &[&sent]).unwrap();
-    assert_eq!(*results[0].as_ref().unwrap(), 0);
+    assert_eq!(results[0].as_ref().unwrap().status, 0);
     let Event::Stored {
         from,
         sop_instance,
@@ -91,7 +90,12 @@ fn one_association_carries_several_classes_and_syntaxes() {
         ),
     ];
     let results = scu::store("PACS", &peer("CT1", listener.port()), &files).unwrap();
-    assert!(results.iter().all(|r| matches!(r, Ok(0))), "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(Sent { status: 0, .. }))),
+        "{results:?}"
+    );
     let kept = open_file(to.join("2.25.3.dcm")).unwrap();
     assert_eq!(
         kept.meta().transfer_syntax(),
@@ -120,7 +124,10 @@ fn files_fail_one_by_one() {
     ];
     let results = scu::store("PACS", &peer("CT1", listener.port()), &files).unwrap();
     assert!(
-        matches!(results[..], [Err(_), Err(_), Ok(0), Err(_)]),
+        matches!(
+            results[..],
+            [Err(_), Err(_), Ok(Sent { status: 0, .. }), Err(_)]
+        ),
         "{results:?}"
     );
 }
@@ -178,7 +185,12 @@ fn small_objects_are_sent_without_a_network_stall() {
     let fast = (0..5).any(|_| {
         let start = Instant::now();
         let results = scu::store("PACS", &peer("CT1", listener.port()), &files).unwrap();
-        assert!(results.iter().all(|r| matches!(r, Ok(0))), "{results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Ok(Sent { status: 0, .. }))),
+            "{results:?}"
+        );
         start.elapsed() < Duration::from_secs(2)
     });
     assert!(fast);
@@ -249,7 +261,10 @@ fn an_object_that_cannot_be_written_is_not_confirmed() {
     std::fs::create_dir(to.join("2.25.1.dcm")).unwrap(); // in the way, even for root
     let peer = peer("CT1", listener.port());
     let results = scu::store("PACS", &peer, &[ct(&from, "2.25.1")]).unwrap();
-    assert!(matches!(results[..], [Ok(0xA700)]), "{results:?}");
+    assert!(
+        matches!(results[..], [Ok(Sent { status: 0xA700, .. })]),
+        "{results:?}"
+    );
     let left = std::fs::read_dir(&to).unwrap().count();
     assert_eq!(left, 1, "the partial file is still there");
 }
@@ -285,4 +300,101 @@ fn nothing_is_sent_after_a_lost_answer() {
     let results = scu::store("CT1", &peer("PACS", port), &files).unwrap();
     assert!(matches!(results[..], [Err(_), Err(_)]), "{results:?}");
     assert_eq!(server.join().unwrap(), 1);
+}
+
+/// Images go compressed if the peer accepts that, and otherwise as they are. The rest is never
+/// compressed, and what is compressed already stays as it is.
+#[test]
+fn images_are_compressed_for_a_peer_that_accepts_it() {
+    let (from, to) = (dir("squeeze-from"), dir("squeeze-to"));
+    let (listener, _events) = listener(&to);
+    let mut report = open_file(ct(&from, "2.25.2")).unwrap();
+    report.remove_element(tags::PIXEL_DATA);
+    report.remove_element(tags::ROWS);
+    let text = from.join("text.dcm");
+    report.write_to_file(&text).unwrap();
+    let files = [ct(&from, "2.25.1"), text];
+    let implicit = fake_peer(|command, _| vec![(response(command, 0).unwrap(), None)]);
+    for compression in Compression::ALL {
+        let squeezing = |port| Peer {
+            compression: Some(compression),
+            ..peer("CT1", port)
+        };
+        let compressed = |port| -> Vec<_> {
+            let results = scu::store("PACS", &squeezing(port), &files).unwrap();
+            let sent = results.into_iter().map(Result::unwrap);
+            sent.map(|sent| (sent.status, sent.compressed)).collect()
+        };
+        assert_eq!(
+            compressed(listener.port()),
+            [(0, Some(Compressed::Yes)), (0, None)]
+        );
+        let image = to.join("2.25.1.dcm");
+        let kept = open_file(&image).unwrap();
+        assert_eq!(kept.meta().transfer_syntax(), compression.uid());
+        let name = kept.element(tags::PATIENT_NAME).unwrap().to_str().unwrap();
+        assert_eq!(name, "SIMULATED^Élodie");
+        let kept = open_file(to.join("2.25.2.dcm")).unwrap();
+        assert_eq!(
+            kept.meta().transfer_syntax(),
+            uids::EXPLICIT_VR_LITTLE_ENDIAN
+        );
+        assert_eq!(
+            compressed(implicit),
+            [(0, Some(Compressed::Refused)), (0, None)]
+        );
+
+        let again = from.join("again.dcm");
+        std::fs::copy(&image, &again).unwrap();
+        let results = scu::store("PACS", &squeezing(listener.port()), &[again]).unwrap();
+        assert_eq!(results[0].as_ref().unwrap().compressed, None);
+    }
+}
+
+/// The others still go.
+#[test]
+fn an_image_that_cannot_be_compressed_without_loss_is_not_sent() {
+    let (from, to) = (dir("overlay-from"), dir("overlay-to"));
+    let (listener, _events) = listener(&to);
+    let mut image = open_file(ct(&from, "2.25.1")).unwrap();
+    let pixels = PrimitiveValue::U16(vec![0x8000; 256 * 256].into());
+    image.put(DataElement::new(tags::PIXEL_DATA, VR::OW, pixels));
+    let old = from.join("old.dcm");
+    image.write_to_file(&old).unwrap();
+    let peer = Peer {
+        compression: Some(Compression::Rle),
+        ..peer("CT1", listener.port())
+    };
+    let results = scu::store("PACS", &peer, &[old, ct(&from, "2.25.2")]).unwrap();
+    let error = format!("{:#}", results[0].as_ref().unwrap_err());
+    assert!(error.contains("outside of the stored bits"), "{error}");
+    assert_eq!(
+        results[1].as_ref().unwrap().compressed,
+        Some(Compressed::Yes)
+    );
+}
+
+/// Such as one with 32 bits for each pixel.
+#[test]
+fn an_image_that_cannot_be_compressed_goes_as_it_is_and_is_told_of() {
+    let (from, to) = (dir("unfit-from"), dir("unfit-to"));
+    let (listener, _events) = listener(&to);
+    let mut image = open_file(ct(&from, "2.25.1")).unwrap();
+    for (tag, value) in [(tags::BITS_ALLOCATED, 32_u16), (tags::COLUMNS, 128)] {
+        image.put(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+    }
+    let unfit = from.join("unfit.dcm");
+    image.write_to_file(&unfit).unwrap();
+    let peer = Peer {
+        compression: Some(Compression::Rle),
+        ..peer("CT1", listener.port())
+    };
+    let results = scu::store("PACS", &peer, &[unfit, ct(&from, "2.25.2")]).unwrap();
+    let sent: Vec<_> = results.into_iter().map(Result::unwrap).collect();
+    assert_eq!(sent[0].compressed, Some(Compressed::Unfit));
+    assert_eq!(sent[1].compressed, Some(Compressed::Yes));
+    let kept = open_file(to.join("2.25.1.dcm")).unwrap();
+    assert_eq!(*kept, *image);
+    let said = scu::not_compressed(&peer, &sent).unwrap();
+    assert_eq!(said, "no RLE for such pixels, images sent uncompressed: 1");
 }

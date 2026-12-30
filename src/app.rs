@@ -12,11 +12,12 @@ use anyhow::{Context, Result, bail};
 use dicom_core::Tag;
 use dicom_dictionary_std::tags;
 
-use crate::config::{Config, Remote};
+use crate::config::{self, Config, Remote};
 use crate::dimse::Dataset;
 use crate::mpps::scheduled_step;
 use crate::scp::{Event, Listener};
-use crate::scu::{self, Query};
+use crate::scu::{self, Peer, Query};
+use crate::tls::{self, Protection, Stranger};
 use crate::workflow::{Exam, ImageState, StepState, check_templates, unscheduled};
 
 mod search;
@@ -116,7 +117,7 @@ pub struct Entry {
     pub doing: Option<&'static str>,
     /// Why the last action failed.
     pub error: Option<String>,
-    /// What came of printing or exporting.
+    /// What came of printing or exporting, or what the archive did not accept as asked.
     pub note: Option<String>,
     /// The archive has been asked to take charge and has not answered yet.
     pub waiting: bool,
@@ -279,7 +280,7 @@ enum Update {
         study: String,
         result: Result<String, String>,
     },
-    Echo(Remote, Result<(), String>),
+    Echo(Remote, Result<()>),
     Listener(Event),
     Log {
         text: String,
@@ -314,7 +315,8 @@ struct Route {
     printers: Vec<Remote>,
     reports: bool,
     templates: Option<PathBuf>,
-    exports: PathBuf,
+    /// The folder with the settings and exams.
+    dir: PathBuf,
 }
 
 impl Route {
@@ -387,8 +389,10 @@ pub struct App {
     pub log: VecDeque<Line>,
     /// Why there is no worklist, by station.
     pub unanswered: BTreeMap<String, String>,
-    /// The results of trying out peers, by address. `None` while it lasts.
-    echoes: BTreeMap<String, Option<Result<(), String>>>,
+    /// The results of trying out peers. `None` while it lasts.
+    echoes: BTreeMap<Peer, Option<Result<(), String>>>,
+    /// The certificates that kept peers from being reached, for the user to trust.
+    strangers: BTreeMap<Peer, Stranger>,
     dir: PathBuf,
     reporter: Reporter,
     updates: Receiver<Update>,
@@ -444,6 +448,7 @@ impl App {
             log: VecDeque::new(),
             unanswered: BTreeMap::new(),
             echoes: BTreeMap::new(),
+            strangers: BTreeMap::new(),
             dir,
             reporter,
             updates,
@@ -488,6 +493,20 @@ impl App {
         &self.dir
     }
 
+    fn certificates(&self) -> PathBuf {
+        config::certificates(&self.dir)
+    }
+
+    /// The certificate of this computer, once a connection has needed one.
+    pub fn certificate(&self) -> Option<PathBuf> {
+        let path = tls::certificate(&self.certificates());
+        path.exists().then_some(path)
+    }
+
+    fn peer(&self, remote: &Remote) -> Peer {
+        remote.peer(&self.certificates())
+    }
+
     /// Where objects of others are kept.
     pub fn received(&self) -> PathBuf {
         self.dir.join("received")
@@ -530,6 +549,7 @@ impl App {
         };
         let listens = self.listener.is_some()
             && self.config.listen_port == config.listen_port
+            && self.config.protection == config.protection
             && ae_titles(&self.config) == ae_titles(&config);
         self.config = config;
         self.is_new = false;
@@ -549,12 +569,11 @@ impl App {
         self.listener = None; // first, for the port may be the same
         let stations = self.config.stations.iter().map(|s| s.ae_title.clone());
         let port = self.config.listen_port;
-        let started = Listener::start(
-            ("0.0.0.0", port),
-            stations.collect(),
-            self.received(),
-            self.events.clone(),
-        );
+        let tls = tls::listener(self.config.protection, &self.certificates());
+        let started = tls.and_then(|tls| {
+            let (dir, events) = (self.received(), self.events.clone());
+            Listener::start(("0.0.0.0", port), stations.collect(), dir, events, tls)
+        });
         self.failures.remove("listener");
         match started {
             Ok(listener) => {
@@ -577,7 +596,7 @@ impl App {
         let today = chrono::Local::now().format("%Y%m%d").to_string();
         let mut queues: BTreeMap<String, Vec<_>> = BTreeMap::new();
         for station in self.config.stations.clone() {
-            let Some(ris) = self.config.peer(&station.ris).map(Remote::peer) else {
+            let Some(ris) = self.config.peer(&station.ris).map(|p| self.peer(p)) else {
                 continue;
             };
             let query = Query {
@@ -680,13 +699,19 @@ impl App {
                 }
                 Update::Echo(remote, result) => {
                     self.jobs -= 1;
-                    let name = &remote.name;
+                    let (name, peer) = (&remote.name, self.peer(&remote));
+                    let result = result.map_err(|error| {
+                        if let Some(stranger) = error.downcast_ref::<Stranger>() {
+                            self.strangers.insert(peer.clone(), stranger.clone());
+                        }
+                        format!("{error:#}")
+                    });
                     let (text, failed) = match &result {
                         Ok(()) => (format!("{name} answers"), false),
                         Err(error) => (format!("{name}: {error}"), true),
                     };
                     self.write_log(text, failed);
-                    self.echoes.insert(address(&remote), Some(result));
+                    self.echoes.insert(peer, Some(result));
                 }
                 Update::Listener(event) => self.take_event(event),
                 Update::Log { text, failed } => self.write_log(text, failed),
@@ -710,7 +735,7 @@ impl App {
                     .sort_by(|a, b| (&a.time, &a.patient).cmp(&(&b.time, &b.patient)));
             }
             Err(error) => {
-                let error = format!("{error:#}");
+                let error = in_words(&error);
                 self.write_log(format!("{station}: no worklist: {error}"), true);
                 let mut stations = self.config.stations.iter();
                 let ris = stations.find(|s| s.ae_title == station).map(|s| &*s.ris);
@@ -805,7 +830,7 @@ impl App {
             ris: self.config.peer(&station.ris).cloned(),
             archive: self.config.peer(&station.pacs).cloned(),
             printers: self.printers().cloned().collect(),
-            exports: self.dir.join("exports"),
+            dir: self.dir.clone(),
             reports: station.reports,
             templates: Some(PathBuf::from(&station.templates))
                 .filter(|path| !path.as_os_str().is_empty()),
@@ -1015,7 +1040,7 @@ impl App {
             let result = steps.carry_out(&mut exam, action, &mut waiting);
             let (note, error) = match result {
                 Ok(note) => (note, None),
-                Err(error) => (None, Some(format!("{error:#}"))),
+                Err(error) => (None, Some(in_words(&error))),
             };
             if let Some(error) = &error {
                 reporter.log(format!("{}: {error}", name_of(&exam)), true);
@@ -1034,18 +1059,61 @@ impl App {
     pub fn echo(&mut self, remote: &Remote) {
         let station = self.config.stations.first();
         let calling = station.map_or("MODALITY".into(), |s| s.ae_title.clone());
-        let remote = remote.clone();
-        self.echoes.insert(address(&remote), None);
+        let (remote, peer) = (remote.clone(), self.peer(remote));
+        if self.echoes.get(&peer) == Some(&None) {
+            return; // its answer must not replace a certificate that the user is looking at
+        }
+        self.strangers.remove(&peer);
+        self.echoes.insert(peer.clone(), None);
         self.spawn(move |reporter| {
-            let result = scu::echo(&calling, &remote.peer()).map_err(|error| format!("{error:#}"));
+            let result = scu::echo(&calling, &peer);
             reporter.send(Update::Echo(remote, result));
         });
     }
 
+    /// Whether a peer could not be reached only because its certificate is not known.
+    pub fn is_stranger(&self, remote: &Remote) -> bool {
+        self.strangers.contains_key(&self.peer(remote))
+    }
+
+    /// Accepts the certificate that a peer has shown when it was tried out, and goes on with what
+    /// that one was in the way of.
+    pub fn trust(&mut self, remote: &Remote) {
+        let Some(stranger) = self.strangers.remove(&self.peer(remote)) else {
+            return;
+        };
+        let name = &remote.name;
+        if let Err(error) = tls::trust(&self.certificates(), &stranger) {
+            self.write_log(format!("{name}: {error:#}"), true);
+            self.echoes
+                .insert(self.peer(remote), Some(Err(format!("{error:#}"))));
+            return;
+        }
+        let fingerprint = stranger.fingerprint();
+        self.write_log(
+            format!("{name}: certificate trusted, SHA-256 {fingerprint}"),
+            false,
+        );
+        if self.config.protection == Protection::KnownOnly {
+            self.listen(); // it knows only what was there when it started
+        }
+        self.echo(remote);
+        if self.config.peers.contains(remote) {
+            self.refresh();
+        }
+    }
+
     /// What came of trying out a peer as it is now: nothing yet, still trying, or the result.
     pub fn tried(&self, remote: &Remote) -> Option<&Option<Result<(), String>>> {
-        self.echoes.get(&address(remote))
+        self.echoes.get(&self.peer(remote))
     }
+}
+
+/// An error of a connection, with what the user can do about it.
+fn in_words(error: &anyhow::Error) -> String {
+    let stranger = error.downcast_ref::<Stranger>();
+    let advice = stranger.map_or("", |_| ". Test it in the settings to trust it");
+    format!("{error:#}{advice}")
 }
 
 fn first_action(step_by_step: bool) -> Action {
@@ -1054,10 +1122,6 @@ fn first_action(step_by_step: bool) -> Action {
     } else {
         Action::Finish
     }
-}
-
-fn address(remote: &Remote) -> String {
-    format!("{}@{}:{}", remote.ae_title, remote.host, remote.port)
 }
 
 fn objects(count: usize) -> String {
@@ -1104,13 +1168,12 @@ impl Steps<'_> {
         waiting: &mut bool,
     ) -> Result<Option<String>> {
         match action {
-            Action::Finish => self.finish(exam, waiting).map(|()| None),
-            Action::Print(_) | Action::Export => self.step(exam, action, waiting).map(Some),
-            _ => self.step(exam, action, waiting).map(|_| None),
+            Action::Finish => self.finish(exam, waiting),
+            _ => self.step(exam, action, waiting),
         }
     }
 
-    fn finish(&self, exam: &mut Exam, waiting: &mut bool) -> Result<()> {
+    fn finish(&self, exam: &mut Exam, waiting: &mut bool) -> Result<Option<String>> {
         let archive = self.route.archive.as_ref();
         if exam.step == StepState::Scheduled {
             self.step(exam, Action::Start, waiting)?;
@@ -1120,7 +1183,7 @@ impl Steps<'_> {
         if running && !acquired && exam.unfinished_end().is_none() {
             self.step(exam, Action::Acquire, waiting)?;
         }
-        let mut stored = Ok(String::new());
+        let mut stored = Ok(None);
         if archive.is_some() && exam.safe() < exam.images.len() {
             stored = self.step(exam, Action::Store, waiting);
         }
@@ -1132,24 +1195,24 @@ impl Steps<'_> {
             };
             self.step(exam, end, waiting)?;
         }
-        stored?;
-        let mut told = Ok(String::new());
+        let note = stored?;
+        let mut told = Ok(None);
         if self.route.availability().is_some() && exam.announced < exam.safe() {
             told = self.step(exam, Action::Notify, waiting);
         }
         // the archive has nothing to do with what the RIS says to that
-        let mut asked = Ok(String::new());
+        let mut asked = Ok(None);
         if archive.is_some_and(|a| a.commitment) && exam.count(ImageState::Stored) > 0 {
             asked = self.step(exam, Action::Commit, waiting);
         }
         match (told, asked) {
             (Err(told), Err(asked)) => bail!("{told:#}; {asked:#}"),
-            (told, asked) => told.and(asked).map(|_| ()),
+            (told, asked) => told.and(asked).map(|_| note),
         }
     }
 
-    /// Gives what was done, in words.
-    fn step(&self, exam: &mut Exam, action: Action, waiting: &mut bool) -> Result<String> {
+    /// Writes what was done to the log. Gives what the user should see besides.
+    fn step(&self, exam: &mut Exam, action: Action, waiting: &mut bool) -> Result<Option<String>> {
         let doing = match action {
             Action::Start => "Starting",
             Action::Acquire => "Acquiring",
@@ -1163,7 +1226,9 @@ impl Steps<'_> {
             Action::Export => "Exporting",
         };
         self.reporter.send(Update::Doing(self.id, doing));
-        let ris = self.route.steps().map(Remote::peer);
+        let peer = |remote: &Remote| remote.peer(&config::certificates(&self.route.dir));
+        let ris = self.route.steps().map(peer);
+        let mut note = None;
         let archive = self
             .route
             .archive
@@ -1189,10 +1254,14 @@ impl Steps<'_> {
             }
             Action::Store => {
                 let archive = archive?;
-                let safe = exam.safe();
-                exam.store(&archive.peer())?;
-                let sent = exam.safe() - safe;
-                format!("{} stored on {}", objects(sent), archive.name)
+                let to = peer(archive);
+                let sent = exam.store(&to)?;
+                note = scu::not_compressed(&to, &sent);
+                let compressed = sent.iter().filter(|s| s.is_compressed()).count();
+                let how = to.compression.filter(|_| compressed > 0);
+                let how = how.map(|how| format!(", {compressed} as {how}"));
+                let how = how.unwrap_or_default();
+                format!("{} stored on {}{how}", objects(sent.len()), archive.name)
             }
             Action::Complete => {
                 exam.complete(ris.as_ref()).context("not completed")?;
@@ -1205,7 +1274,7 @@ impl Steps<'_> {
             Action::Commit => {
                 let archive = archive?;
                 *waiting = false;
-                exam.request_commitment(&archive.peer(), self.events)
+                exam.request_commitment(&peer(archive), self.events)
                     .context("commitment not requested")?;
                 *waiting = true;
                 format!("commitment requested from {}", archive.name)
@@ -1213,13 +1282,13 @@ impl Steps<'_> {
             Action::Notify => {
                 let ris = self.route.availability();
                 let ris = ris.context("the RIS does not want to know what the PACS has")?;
-                exam.announce(&ris.peer(), &archive?.peer())?;
+                exam.announce(&peer(ris), &peer(archive?))?;
                 format!("{} told of {}", ris.name, objects(exam.announced))
             }
             Action::Print(index) => {
                 let printer = self.route.printers.get(index);
                 let printer = printer.context("this printer is not set up any more")?;
-                let printed = exam.print(&printer.peer()).context("printing failed")?;
+                let printed = exam.print(&peer(printer)).context("printing failed")?;
                 let (images, films) = (
                     counted(printed.images, "image"),
                     counted(printed.films, "film"),
@@ -1227,7 +1296,7 @@ impl Steps<'_> {
                 format!("{images} printed on {}, {films}", printer.name)
             }
             Action::Export => {
-                let folder = export_folder(&self.route.exports, exam);
+                let folder = export_folder(&self.route.dir.join("exports"), exam);
                 exam.export(&folder).context("not exported")?;
                 format!("exported to {}", folder.display())
             }
@@ -1235,7 +1304,14 @@ impl Steps<'_> {
         };
         self.reporter
             .log(format!("{}: {done}", name_of(exam)), false);
-        Ok(done)
+        if let Some(note) = &note {
+            self.reporter
+                .log(format!("{}: {note}", name_of(exam)), true);
+        }
+        if matches!(action, Action::Print(_) | Action::Export) {
+            note = Some(done);
+        }
+        Ok(note)
     }
 }
 

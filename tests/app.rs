@@ -2,14 +2,20 @@
 mod common;
 use common::*;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use dicom_dictionary_std::tags;
+use dicom_object::open_file;
 use modality_emulator::app::{Action, App, Purpose, Way};
+use modality_emulator::compress::Compression;
 use modality_emulator::config::{Config, Remote};
 use modality_emulator::dimse::{Operation, response};
+use modality_emulator::scp::{Event, Listener};
+use modality_emulator::scu::{self, Secret};
+use modality_emulator::tls::{self, Protection};
 use modality_emulator::workflow::StepState;
 
 fn open(dir: &Path) -> App {
@@ -759,4 +765,171 @@ fn a_study_without_a_usable_uid_is_not_offered() {
     app.search("CT1", "SIM-0001");
     settle(&mut app);
     assert!(app.search.as_ref().unwrap().found.is_empty());
+}
+
+/// An archive that is one of us, so that it can do TLS and takes compressed images.
+fn archive(name: &str, protection: Protection) -> (u16, Listener, Receiver<Event>, PathBuf) {
+    let dir = dir(name);
+    let own = tls::listener(protection, &dir).unwrap();
+    let (sender, events) = channel();
+    let stored = dir.join("stored");
+    let titles = vec!["PACS".into()];
+    let listener = Listener::start(("127.0.0.1", 0), titles, stored.clone(), sender, own).unwrap();
+    (listener.port(), listener, events, stored)
+}
+
+#[test]
+fn a_certificate_is_trusted_once() {
+    let (ris, _seen) = hospital(Hospital::default());
+    let (port, _listener, _events, stored) = archive("app-tls-there", Protection::Tls);
+    let mut config = config(ris);
+    config.peers[1] = Remote {
+        port,
+        tls: true,
+        commitment: false,
+        user: "somebody".into(),
+        password: Secret("S3CRET".into()),
+        ..config.peers[1].clone()
+    };
+    let pacs = config.peers[1].clone();
+    let mut app = app("app-tls", &config);
+    app.run_order(0, false);
+    settle(&mut app);
+    let error = app.exams[0].error.clone().unwrap();
+    assert!(error.contains("certificate is not trusted"), "{error}");
+    assert!(error.contains("Test it in the settings"), "{error}");
+    assert!(!app.is_stranger(&pacs), "only a test asks for that");
+
+    app.echo(&pacs);
+    settle(&mut app);
+    assert!(app.is_stranger(&pacs));
+    app.trust(&pacs);
+    settle(&mut app);
+    assert!(!app.is_stranger(&pacs));
+    assert!(matches!(app.tried(&pacs), Some(Some(Ok(())))));
+    app.perform(app.exams[0].id, Action::Finish);
+    settle(&mut app);
+    assert_eq!((app.exams[0].stored, &app.exams[0].error), (21, &None));
+    assert_eq!(std::fs::read_dir(stored).unwrap().count(), 21);
+    assert!(!log(&app).contains("S3CRET"));
+}
+
+/// The user is looking at one certificate, and must not accept another one with it.
+#[test]
+fn a_certificate_does_not_change_while_it_is_looked_at() {
+    let (port, _listener, events, _stored) = archive("app-look-there", Protection::Tls);
+    let mut config = config(port);
+    config.peers[1].tls = true;
+    let pacs = config.peers[1].clone();
+    config.stations.iter_mut().for_each(|s| s.ris.clear());
+    let mut app = app("app-look", &config);
+    app.echo(&pacs);
+    app.echo(&pacs);
+    settle(&mut app);
+    assert!(app.is_stranger(&pacs));
+    next(&events);
+    let more = events.recv_timeout(Duration::from_millis(300));
+    assert!(more.is_err(), "asked twice: {more:?}");
+}
+
+#[test]
+fn the_worklist_comes_once_the_ris_is_trusted() {
+    let there = dir("app-ris-there");
+    let (port, _seen) = hospital(Hospital {
+        tls: tls::listener(Protection::Tls, &there).unwrap(),
+        ..Hospital::default()
+    });
+    let mut config = config(port);
+    config.peers.iter_mut().for_each(|p| p.tls = true);
+    let ris = config.peers[0].clone();
+    let mut app = app("app-ris", &config);
+    assert!(app.worklist.is_empty());
+    let problems = app.problems().join(" ");
+    assert!(problems.contains("Test it in the settings"), "{problems}");
+    app.echo(&ris);
+    settle(&mut app);
+    app.trust(&ris);
+    settle(&mut app);
+    assert_eq!(app.worklist.len(), 1);
+    assert!(app.problems().is_empty(), "{:?}", app.problems());
+}
+
+/// The listener knows only the certificates that were there when it started.
+#[test]
+fn a_system_that_is_trusted_can_connect_at_once() {
+    let (ris, _seen) = hospital(Hospital::default());
+    let (port, _listener, _events, _stored) = archive("app-mutual-there", Protection::Tls);
+    let mut config = config(ris);
+    (config.peers[1].port, config.peers[1].tls) = (port, true);
+    config.protection = Protection::KnownOnly;
+    let pacs = config.peers[1].clone();
+    let mut app = app("app-mutual", &config);
+    let problems = app.problems().join(" ");
+    assert!(problems.contains("trusted"), "nobody is known: {problems}");
+    app.echo(&pacs);
+    settle(&mut app);
+    app.trust(&pacs);
+    settle(&mut app);
+    assert!(app.problems().is_empty(), "{:?}", app.problems());
+
+    // the archive calls back; it knows our certificate, and we know its
+    let own = std::fs::read(app.certificate().unwrap()).unwrap();
+    let there = Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-mutual-there");
+    std::fs::create_dir_all(there.join("trusted")).unwrap();
+    std::fs::write(there.join("trusted/modality.pem"), own).unwrap();
+    let mut station = Remote::new("CT1");
+    (station.port, station.tls) = (config.listen_port, true);
+    scu::echo("PACS", &station.peer(&there)).unwrap();
+    station.tls = false;
+    scu::echo("PACS", &station.peer(&there)).unwrap_err();
+    wait(&mut app, "not told", |app| log(app).contains("PACS tested"));
+
+    // and encryption can be switched off again
+    config.protection = Protection::None;
+    app.apply(config).unwrap();
+    settle(&mut app);
+    scu::echo("PACS", &station.peer(&there)).unwrap();
+}
+
+#[test]
+fn images_are_stored_compressed_or_it_is_said_that_they_are_not() {
+    let (ris, _seen) = hospital(Hospital::default());
+    let (port, _listener, _events, stored) = archive("app-squeeze-there", Protection::None);
+    let mut config = config(ris);
+    config.peers[1].commitment = false;
+    config.peers[1].compression = Some(Compression::JpegLs);
+    let templates = dir("app-squeeze-templates");
+    ct(&templates, "2.25.1");
+    let mut simple = config.clone(); // the hospital takes only what is not compressed
+    config.peers[1].port = port;
+    let mut app = app("app-squeeze", &config);
+    app.run_order(0, false);
+    settle(&mut app);
+    assert_eq!((app.exams[0].stored, &app.exams[0].note), (21, &None));
+    let said = "21 objects stored on PACS, 20 as JPEG-LS";
+    assert!(log(&app).contains(said), "{}", log(&app));
+    let images = std::fs::read_dir(stored).unwrap().filter(|entry| {
+        let image = open_file(entry.as_ref().unwrap().path()).unwrap();
+        image.meta().transfer_syntax() == Compression::JpegLs.uid()
+    });
+    assert_eq!(images.count(), 20);
+
+    config.stations[0].templates = templates.display().to_string();
+    app.apply(config).unwrap();
+    app.run_unscheduled(0, false);
+    settle(&mut app);
+    let said = "1 object stored on PACS, 1 as JPEG-LS";
+    assert!(log(&app).contains(said), "{}", log(&app));
+
+    simple.today_only = !simple.today_only; // asks for the worklist again
+    app.apply(simple).unwrap();
+    settle(&mut app);
+    app.run_unscheduled(0, false);
+    settle(&mut app);
+    let note = app.exams[0].note.clone().unwrap();
+    assert_eq!(app.exams[0].error, None);
+    assert!(
+        note.contains("does not accept JPEG-LS, images sent uncompressed: 20"),
+        "{note}"
+    );
 }

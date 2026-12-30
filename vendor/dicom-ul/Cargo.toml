@@ -1,0 +1,102 @@
+# dicom-ul 0.10.1 from crates.io, without its tests, and with one change in `accept_tls` of
+# src/association/server.rs: without it, a thread of the listener spins for ever when a peer hangs
+# up before the connection is set up. Go back to the one of crates.io once that has the change.
+
+[package]
+edition = "2024"
+rust-version = "1.85.0"
+name = "dicom-ul"
+version = "0.10.1"
+authors = [
+    "Eduardo Pinho <enet4mikeenet@gmail.com>",
+    "Paul Knopf <pauldotknopf@gmail.com>",
+]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Types and methods for interacting with the DICOM Upper Layer Protocol"
+readme = "README.md"
+keywords = [
+    "dicom",
+    "network",
+]
+categories = ["network-programming"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Enet4/dicom-rs"
+
+[package.metadata.docs.rs]
+features = [
+    "async",
+    "tls",
+]
+
+[features]
+async = ["dep:tokio"]
+async-tls = [
+    "async",
+    "sync-tls",
+    "dep:tokio-rustls",
+]
+default = []
+full = ["async-tls"]
+sync-tls = ["dep:rustls"]
+tls = ["sync-tls"]
+
+[lib]
+name = "dicom_ul"
+path = "src/lib.rs"
+
+[dependencies.byteordered]
+version = "0.6"
+
+[dependencies.bytes]
+version = "1.11.1"
+
+[dependencies.cfg-if]
+version = "1.0.3"
+
+[dependencies.dicom-encoding]
+version = "0.10.1"
+
+[dependencies.dicom-transfer-syntax-registry]
+version = "0.10.1"
+default-features = false
+
+[dependencies.rustls]
+version = "0.23.31"
+features = [
+    "logging",
+    "tls12",
+    "std",
+]
+optional = true
+default-features = false
+
+[dependencies.snafu]
+version = "0.9"
+
+[dependencies.tokio]
+version = "^1.38"
+features = [
+    "rt",
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+]
+optional = true
+
+[dependencies.tokio-rustls]
+version = "0.26.2"
+features = [
+    "logging",
+    "tls12",
+]
+optional = true
+default-features = false
+
+[dependencies.tracing]
+version = "0.1.34"

@@ -16,8 +16,13 @@ dicom-encoding = "0.10.1"
 dicom-object = "0.10.1"
 dicom-parser = "0.10.1"
 dicom-transfer-syntax-registry = "0.10.1"
-dicom-ul = "0.10.1"
+dicom-ul = { version = "0.10.1", features = ["sync-tls"] }
 eframe = "0.38.1"
+pure_jpeg2k = { version = "4.1.0", default-features = false, features = ["encode"] }
+pure_jpegls = "4.1.0"
+rcgen = { version = "0.14.4", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17.14"
+rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
@@ -30,3 +35,6 @@ opt-level = 1 # drawing cines pixel by pixel is slow without
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
+
+[patch.crates-io]
+dicom-ul = { path = "vendor/dicom-ul" } # why: see the top of its Cargo.toml

@@ -3,7 +3,7 @@
 //! Each exam has a directory of its own, updated after every step, so it can be reopened:
 //! `exam.json` (state and UIDs, no patient data), `worklist.dcm` and the images.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::dimse::{Dataset, Operation};
 use crate::print::{self, Printed};
 use crate::scp::{Event, is_uid};
-use crate::scu::{self, Peer};
+use crate::scu::{self, Peer, Sent};
 use crate::{media, modality, mpps};
 
 const STEP: &str = uids::MODALITY_PERFORMED_PROCEDURE_STEP;
@@ -152,10 +152,16 @@ pub fn check_templates(path: &Path) -> Result<()> {
     modality::replay::check(path)
 }
 
-/// Replaces the file in one go, so that a crash leaves the old contents or the new ones.
+/// Replaces the file in one go, so that a crash leaves the old contents or the new ones. Only
+/// this user can read it: it may have a password, or a patient of a worklist.
 pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
     let partial = path.with_added_extension("part");
-    let mut file = File::create(&partial)?;
+    let _ = fs::remove_file(&partial); // of a crash, perhaps with other permissions
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] // on Windows the folder is that of the user already
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&partial)?;
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file); // Windows does not rename open files
@@ -415,7 +421,8 @@ impl Exam {
     }
 
     /// Sends the images that the archive does not have yet, or did not take charge of.
-    pub fn store(&mut self, archive: &Peer) -> Result<()> {
+    /// Gives what became of each, if the archive has them all then.
+    pub fn store(&mut self, archive: &Peer) -> Result<Vec<Sent>> {
         let waiting: Vec<usize> = (0..self.images.len())
             .filter(|&i| {
                 let state = self.images[i].state;
@@ -424,13 +431,14 @@ impl Exam {
             .collect();
         let files: Vec<PathBuf> = waiting.iter().map(|&i| self.image_path(i)).collect();
         let results = scu::store(&self.station, archive, &files)?;
-        let mut failure = None;
+        let (mut failure, mut stored) = (None, Vec::new());
         for (&index, result) in waiting.iter().zip(results) {
             match result {
-                Ok(status) if scu::is_stored(status) => {
+                Ok(sent) if scu::is_stored(sent.status) => {
                     self.images[index].state = ImageState::Stored;
+                    stored.push(sent);
                 }
-                Ok(status) => {
+                Ok(Sent { status, .. }) => {
                     failure = Some(anyhow::anyhow!(
                         "the archive refused it with status {status:04X}H"
                     ));
@@ -440,13 +448,12 @@ impl Exam {
             }
         }
         self.save()?;
-        let stored = |&&i: &&usize| self.images[i].state == ImageState::Stored;
-        let missing = waiting.len() - waiting.iter().filter(stored).count();
+        let missing = waiting.len() - stored.len();
         match failure {
             Some(error) => {
                 Err(error.context(format!("not stored: {missing} of {}", waiting.len())))
             }
-            None => Ok(()),
+            None => Ok(stored),
         }
     }
 

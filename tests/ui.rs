@@ -12,6 +12,8 @@ use eframe::egui::{
 };
 use modality_emulator::config::Config;
 use modality_emulator::dimse::Operation;
+use modality_emulator::scu::Secret;
+use modality_emulator::tls::{self, Protection};
 use modality_emulator::ui::Window;
 use modality_emulator::workflow::StepState;
 
@@ -97,6 +99,13 @@ impl Screen {
 
     fn click(&mut self, text: &str) {
         self.click_nth(text, 0);
+    }
+
+    /// Clicks what a table has in this row, under this head.
+    fn click_cell(&mut self, row: &str, head: &str) {
+        let find = |text: &str| self.texts.iter().find(|(t, _)| t == text).unwrap().1;
+        let pos = Pos2::new(find(head).left() + 8.0, find(row).center().y);
+        self.click_at(pos);
     }
 
     fn click_at(&mut self, pos: Pos2) {
@@ -297,7 +306,7 @@ fn a_connection_is_tested_with_one_click() {
     screen.click("Settings");
     screen.click_nth("Test", 0);
     screen.settle();
-    assert!(screen.shows("It answers."));
+    assert!(screen.shows("RIS answers."));
     screen.click_nth("Test", 1);
     screen.settle();
     let pacs = &screen.config().peers[1];
@@ -307,7 +316,7 @@ fn a_connection_is_tested_with_one_click() {
     screen.click(&port.to_string());
     screen.write("1");
     screen.press(Key::Enter);
-    assert!(!screen.shows("It answers."));
+    assert!(!screen.shows("RIS answers."));
 }
 
 #[test]
@@ -685,4 +694,45 @@ fn enter_neither_prints_nor_exports() {
     }
     let exam = &screen.window.app.exams[0];
     assert!(exam.step == StepState::Completed && exam.note.is_none());
+}
+
+/// Two clicks: the box, which also asks for the certificate, and the button that accepts it.
+#[test]
+fn an_encrypted_connection_takes_two_clicks() {
+    let there = dir("ui-tls-there");
+    let (port, _seen) = hospital(Hospital {
+        tls: tls::listener(Protection::Tls, &there).unwrap(),
+        ..Hospital::default()
+    });
+    let mut screen = Screen::set_up("ui-tls", &config(port));
+    screen.click("Settings");
+    let clicks = screen.clicks;
+    screen.click_cell("RIS", "TLS");
+    screen.settle();
+    assert!(screen.shows("SHA-256"));
+    screen.click("Trust RIS");
+    screen.settle();
+    assert_eq!(screen.clicks - clicks, 2);
+    assert!(screen.shows("RIS answers, encrypted."));
+    assert!(!screen.shows("Trust RIS"));
+    assert!(screen.config().peers[0].tls);
+    assert!(screen.shows("Certificate of this computer"));
+
+    assert!(!screen.shows("calls back over TLS"));
+    screen.click_cell("PACS", "TLS");
+    screen.settle();
+    assert!(screen.shows("PACS: if it calls back over TLS"));
+}
+
+#[test]
+fn a_password_is_not_shown_and_its_way_in_the_clear_is_warned_of() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.peers[1].user = "somebody".into();
+    config.peers[1].password = Secret("S3CRET".into());
+    let mut screen = Screen::set_up("ui-password", &config);
+    screen.click("Settings");
+    assert!(screen.shows("somebody") && !screen.shows("S3CRET"));
+    assert!(screen.shows("PACS: without TLS"));
+    assert!(!screen.shows("RIS: without TLS"));
 }

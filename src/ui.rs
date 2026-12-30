@@ -14,8 +14,10 @@ use eframe::egui::{
 use eframe::{Frame, egui};
 
 use crate::app::{Action, App, Entry, Purpose, Way};
+use crate::compress::Compression;
 use crate::config::{Config, Remote, Station};
 use crate::modality::{KINDS, kind_of};
+use crate::tls::Protection;
 use crate::workflow::StepState;
 
 pub const APP_NAME: &str = "DICOM Modality Emulator";
@@ -689,7 +691,14 @@ impl Window {
                 let label = ui.label("Port of this computer for commitment results and studies:");
                 ui.add(DragValue::new(&mut settings.draft.listen_port))
                     .labelled_by(label.id);
+                protection(ui, &mut settings.draft.protection, label.id);
             });
+            if let Some(certificate) = self.app.certificate() {
+                ui.label(format!(
+                    "Certificate of this computer, for systems that have to know it: {}",
+                    certificate.display()
+                ));
+            }
             ui.label(format!(
                 "Exams, objects received and settings are in {}",
                 self.app.dir().display()
@@ -832,9 +841,14 @@ fn heads<const N: usize>(ui: &mut Ui, heads: [&str; N]) -> [Id; N] {
 }
 
 fn field(ui: &mut Ui, value: &mut String, width: f32, label: Id) -> Response {
+    any_field(ui, value, width, label, false)
+}
+
+fn any_field(ui: &mut Ui, value: &mut String, width: f32, label: Id, secret: bool) -> Response {
     let height = ui.spacing().interact_size.y;
     // a grid ignores the desired width
-    let response = ui.add_sized([width, height], TextEdit::singleline(value));
+    let edit = TextEdit::singleline(value).password(secret);
+    let response = ui.add_sized([width, height], edit);
     if response.gained_focus() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
         select_all(ui, response.id, value); // reached with the keyboard
     }
@@ -861,9 +875,13 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
                 "Host",
                 "Port",
                 "AE title",
-                "MPPS (RIS)",
-                "Availability (RIS)",
-                "Commitment (PACS)",
+                "TLS",
+                "User",
+                "Password",
+                "Compression",
+                "MPPS",
+                "Notify",
+                "Commit",
                 "Printer",
                 "Test system",
                 "",
@@ -872,23 +890,56 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
         for i in 0..settings.draft.peers.len() {
             let peer = &mut settings.draft.peers[i];
             let name = peer.name.clone();
-            let response = field(ui, &mut peer.name, 110.0, heads[0]);
-            let host = field(ui, &mut peer.host, 160.0, heads[1]);
+            let response = field(ui, &mut peer.name, 90.0, heads[0]);
+            let host = field(ui, &mut peer.host, 130.0, heads[1]);
             if i == 0 && settings.focus {
                 settings.focus = false;
                 host.request_focus();
                 select_all(ui, host.id, &peer.host);
             }
             ui.add(DragValue::new(&mut peer.port)).labelled_by(heads[2]);
-            field(ui, &mut peer.ae_title, 130.0, heads[3]);
-            for (value, head) in [
-                (&mut peer.mpps, heads[4]),
-                (&mut peer.availability, heads[5]),
-                (&mut peer.commitment, heads[6]),
-                (&mut peer.printer, heads[7]),
-                (&mut peer.test_system, heads[8]),
+            field(ui, &mut peer.ae_title, 110.0, heads[3]);
+            let tls = ui.add(Checkbox::without_text(&mut peer.tls));
+            let tls = tls.labelled_by(heads[4]);
+            if tls
+                .on_hover_text(
+                    "Encrypt the connections to it. Its port for TLS is often another one.",
+                )
+                .changed()
+                && peer.tls
+            {
+                app.echo(peer); // for its certificate, which has to be trusted once
+            }
+            field(ui, &mut peer.user, 70.0, heads[5])
+                .on_hover_text("Name this user to it. Leave it empty if it does not ask for one.");
+            any_field(ui, &mut peer.password.0, 70.0, heads[6], true)
+                .on_hover_text("Kept as plain text in the settings, which only you can read");
+            compression(ui, i, &mut peer.compression, heads[7]);
+            for (value, head, hover) in [
+                (
+                    &mut peer.mpps,
+                    heads[8],
+                    "RIS: tell it when exams start and end",
+                ),
+                (
+                    &mut peer.availability,
+                    heads[9],
+                    "RIS: tell it which objects the PACS has",
+                ),
+                (
+                    &mut peer.commitment,
+                    heads[10],
+                    "PACS: ask it to take charge of the objects",
+                ),
+                (&mut peer.printer, heads[11], "It prints images"),
+                (
+                    &mut peer.test_system,
+                    heads[12],
+                    "Anything else needs a yes before something is sent to it",
+                ),
             ] {
-                ui.add(Checkbox::without_text(value)).labelled_by(head);
+                let value = ui.add(Checkbox::without_text(value));
+                value.labelled_by(head).on_hover_text(hover);
             }
             ui.horizontal(|ui| {
                 if ui.button("Test").clicked() {
@@ -896,18 +947,6 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
                 }
                 if ui.button("Remove").clicked() {
                     remove = Some(i);
-                }
-                match app.tried(peer) {
-                    None => {}
-                    Some(None) => {
-                        ui.spinner();
-                    }
-                    Some(Some(Ok(()))) => {
-                        ui.label("It answers.");
-                    }
-                    Some(Some(Err(error))) => {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
                 }
             });
             ui.end_row();
@@ -920,6 +959,24 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
             }
         }
     });
+    for peer in &settings.draft.peers {
+        if !peer.user.is_empty() && !peer.tls {
+            let text = format!(
+                "{}: without TLS, anybody on the network can read the user and the password",
+                peer.name
+            );
+            ui.colored_label(ui.visuals().warn_fg_color, text);
+        }
+        let mut stations = settings.draft.stations.iter();
+        let calls_back = peer.commitment && stations.any(|s| s.pacs == peer.name);
+        if peer.tls && calls_back && settings.draft.protection == Protection::None {
+            ui.label(format!(
+                "{}: if it calls back over TLS, encrypt the port of this computer too, below",
+                peer.name
+            ));
+        }
+        tried(ui, peer, app);
+    }
     if let Some(index) = remove {
         settings.finish_renaming();
         let gone = settings.draft.peers.remove(index).name;
@@ -937,6 +994,69 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
         let name = free_name("SYSTEM", taken);
         settings.draft.peers.push(Remote::new(&name));
     }
+}
+
+/// What came of testing the connection.
+fn tried(ui: &mut Ui, peer: &Remote, app: &mut App) {
+    let Some(result) = app.tried(peer).cloned() else {
+        return;
+    };
+    let name = &peer.name;
+    match result {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Testing {name}"));
+            });
+        }
+        Some(Ok(())) => {
+            let how = if peer.tls { ", encrypted" } else { "" };
+            ui.label(format!("{name} answers{how}."));
+        }
+        Some(Err(error)) => {
+            ui.colored_label(ui.visuals().error_fg_color, format!("{name}: {error}"));
+            if app.is_stranger(peer) {
+                ui.horizontal(|ui| {
+                    if ui.button(format!("Trust {name}")).clicked() {
+                        app.trust(peer);
+                    }
+                    ui.label("if this SHA-256 is that of its certificate");
+                });
+            }
+        }
+    }
+}
+
+fn protection(ui: &mut Ui, value: &mut Protection, label: Id) {
+    let shown = |value| match value {
+        Protection::None => "Not encrypted",
+        Protection::Tls => "TLS",
+        Protection::KnownOnly => "TLS, from trusted systems only",
+    };
+    ComboBox::from_id_salt("protection")
+        .selected_text(shown(*value))
+        .show_ui(ui, |ui| {
+            for option in [Protection::None, Protection::Tls, Protection::KnownOnly] {
+                ui.selectable_value(value, option, shown(option));
+            }
+        })
+        .response
+        .labelled_by(label);
+}
+
+fn compression(ui: &mut Ui, row: usize, value: &mut Option<Compression>, label: Id) {
+    let shown = |value: Option<Compression>| value.map_or("None".into(), |c| c.to_string());
+    let all = Compression::ALL.map(Some);
+    ComboBox::from_id_salt(("compression", row))
+        .selected_text(shown(*value))
+        .show_ui(ui, |ui| {
+            for option in std::iter::once(None).chain(all) {
+                ui.selectable_value(value, option, shown(option));
+            }
+        })
+        .response
+        .labelled_by(label)
+        .on_hover_text("PACS: send it images compressed like this, without loss, if it accepts it");
 }
 
 fn stations(ui: &mut Ui, settings: &mut Settings) {

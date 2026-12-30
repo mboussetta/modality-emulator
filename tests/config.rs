@@ -2,7 +2,10 @@
 mod common;
 use common::dir;
 
+use modality_emulator::compress::Compression;
 use modality_emulator::config::Config;
+use modality_emulator::scu::Secret;
+use modality_emulator::tls::Protection;
 
 #[test]
 fn there_is_a_station_of_every_kind_to_begin_with() {
@@ -54,6 +57,22 @@ fn a_damaged_file_is_an_error_and_is_kept() {
     assert_eq!(kept, "stations = 7");
 }
 
+/// The text of the error is shown and may be copied to others.
+#[test]
+fn an_error_in_the_settings_does_not_show_the_password() {
+    let dir = dir("config-typo");
+    for (line, contents) in [
+        (2, "listen_port = 1\npassword = S3CRET\n"),
+        (1, "listen_port = \"S3CRET\"\n"),
+    ] {
+        std::fs::write(dir.join("config.toml"), contents).unwrap();
+        let error = Config::load(&dir).unwrap_err();
+        let said = format!("{error:#} {error:?}");
+        assert!(!said.contains("S3CRET"), "{said}");
+        assert!(said.contains(&format!("line {line}")), "{said}");
+    }
+}
+
 #[test]
 fn settings_that_cannot_work_are_refused() {
     let refused = |what: &str, change: fn(&mut Config)| {
@@ -77,6 +96,9 @@ fn settings_that_cannot_work_are_refused() {
     refused("no port", |c| c.peers[0].port = 0);
     refused("no listener port", |c| c.listen_port = 0);
     refused("unknown peer", |c| c.stations[0].ris = "gone".into());
+    refused("password without a user", |c| {
+        c.peers[0].password = Secret("secret".into());
+    });
     refused("unknown kind", |c| c.stations[0].modality = "??".into());
 }
 
@@ -104,12 +126,43 @@ fn settings_of_an_earlier_version_can_be_read() {
     let path = dir.join("config.toml");
     let written = std::fs::read_to_string(&path).unwrap();
     let earlier = written.lines().filter(|line| {
-        !["availability", "printer", "reports", "templates"]
-            .iter()
-            .any(|name| line.starts_with(name))
+        ![
+            "availability",
+            "printer",
+            "reports",
+            "templates",
+            "protection",
+            "tls",
+            "user",
+            "password",
+            "compression",
+        ]
+        .iter()
+        .any(|name| line.starts_with(name))
     });
     std::fs::write(&path, earlier.collect::<Vec<_>>().join("\n")).unwrap();
     let config = Config::load(&dir).unwrap().unwrap();
     assert_eq!(config, Config::default());
     assert!(config.peers.iter().all(|p| !p.availability && !p.printer));
+}
+
+/// The file has a password.
+#[cfg(unix)]
+#[test]
+fn only_the_user_can_read_the_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dir("config-private");
+    let mut config = Config::default();
+    config.peers[1].tls = true;
+    config.peers[1].user = "somebody".into();
+    config.peers[1].password = Secret("S3CRET".into());
+    config.peers[1].compression = Some(Compression::Jpeg2000);
+    config.protection = Protection::KnownOnly;
+    config.save(&dir).unwrap();
+    let mode = std::fs::metadata(dir.join("config.toml"))
+        .unwrap()
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    assert!(!format!("{config:?}").contains("S3CRET"));
+    assert_eq!(Config::load(&dir).unwrap(), Some(config));
 }
