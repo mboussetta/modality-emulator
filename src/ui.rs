@@ -13,7 +13,7 @@ use eframe::egui::{
 };
 use eframe::{Frame, egui};
 
-use crate::app::{Action, App, Entry};
+use crate::app::{Action, App, Entry, Purpose, Way};
 use crate::config::{Config, Remote, Station};
 use crate::modality::{KINDS, kind_of};
 use crate::workflow::StepState;
@@ -26,6 +26,18 @@ pub struct Window {
     /// The exam that the user is busy with. Enter does its next step.
     current: Option<u64>,
     settings: Option<Settings>,
+    archive: Option<Archive>,
+}
+
+/// The search in an archive while its screen is open.
+struct Archive {
+    text: String,
+    /// The station that asks its PACS.
+    station: String,
+    /// The field has to get the focus.
+    focus: bool,
+    /// The field or a list has the keyboard, so Escape is for that.
+    typing: bool,
 }
 
 /// The settings while their screen is open.
@@ -131,6 +143,7 @@ impl Window {
             app,
             step_by_step: false,
             current: None,
+            archive: None,
         })
     }
 
@@ -152,6 +165,8 @@ impl Window {
             .show(ui, |ui| self.log(ui));
         if self.settings.is_some() {
             egui::CentralPanel::default().show(ui, |ui| self.settings(ui));
+        } else if self.archive.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| self.archive(ui));
         } else {
             Panel::top("worklist")
                 .resizable(true)
@@ -160,7 +175,7 @@ impl Window {
             egui::CentralPanel::default().show(ui, |ui| self.exams(ui));
         }
         self.question(ui.ctx());
-        if leave {
+        if leave && self.archive.take().is_none() {
             match &mut self.settings {
                 // the screen stays while something is wrong with it
                 Some(settings) => {
@@ -178,11 +193,14 @@ impl Window {
     fn toolbar(&mut self, ui: &mut Ui) -> bool {
         let mut leave = false;
         let mut refresh = false;
+        let mut search = None;
         Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if self.settings.is_some() {
                     ui.heading("Settings");
+                } else if self.archive.is_some() {
+                    ui.heading("Archive");
                 } else {
                     ui.heading("Worklist");
                     refresh = ui.button("Refresh").on_hover_text("F5").clicked()
@@ -198,15 +216,27 @@ impl Window {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    leave = if let Some(settings) = &self.settings {
+                    let settings = self.settings.as_ref().map(|s| s.typing);
+                    let typing = settings.or(self.archive.as_ref().map(|a| a.typing));
+                    leave = if let Some(typing) = typing {
+                        let asked = self.app.question().is_some(); // Escape is for that then
                         ui.button("Back to the worklist").clicked()
-                            || !settings.typing && ui.input(|i| i.key_pressed(Key::Escape))
+                            || !typing && !asked && ui.input(|i| i.key_pressed(Key::Escape))
                     } else {
                         ui.button("Settings").clicked()
                     };
+                    if typing.is_none()
+                        && let Some((_, station)) = self.app.archives().first()
+                        && ui
+                            .button("Archive")
+                            .on_hover_text("Look for studies in the PACS and copy them here")
+                            .clicked()
+                    {
+                        search = Some((*station).to_owned());
+                    }
                 });
             });
-            if self.settings.is_none() {
+            if self.settings.is_none() && self.archive.is_none() {
                 self.unscheduled(ui);
             }
             let refused = self.settings.as_ref().and_then(|s| s.refused.as_ref());
@@ -220,6 +250,10 @@ impl Window {
         });
         if refresh {
             self.app.refresh();
+        }
+        if let Some(station) = search {
+            self.app.search(&station, "");
+            self.open_archive(String::new(), station);
         }
         leave
     }
@@ -273,6 +307,144 @@ impl Window {
         self.current = self.app.exams.first().map(|e| e.id);
     }
 
+    fn open_archive(&mut self, text: String, station: String) {
+        self.archive = Some(Archive {
+            text,
+            station,
+            focus: true,
+            typing: true,
+        });
+    }
+
+    fn archive(&mut self, ui: &mut Ui) {
+        let Some(screen) = &mut self.archive else {
+            return;
+        };
+        let mut search = false;
+        ui.horizontal(|ui| {
+            let label = ui.label("Patient ID, accession number or name (family name first):");
+            let field = field(ui, &mut screen.text, 260.0, label.id)
+                .on_hover_text("Empty for the studies of today");
+            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                search = true;
+                screen.focus = true; // for the next one
+            }
+            if std::mem::take(&mut screen.focus) {
+                field.request_focus();
+                select_all(ui, field.id, &screen.text);
+            }
+            search |= ui.button("Search").clicked();
+            let archives = self.app.archives();
+            if archives.len() > 1 {
+                let shown = archives.iter().find(|(_, s)| *s == screen.station);
+                ComboBox::from_id_salt("archive")
+                    .selected_text(shown.map_or("", |(name, _)| *name))
+                    .show_ui(ui, |ui| {
+                        for (name, station) in &archives {
+                            let chosen = *station == screen.station;
+                            if ui.selectable_label(chosen, *name).clicked() {
+                                screen.station = (*station).into();
+                                search = true;
+                            }
+                        }
+                    });
+            }
+            let ctx = ui.ctx();
+            screen.typing = ctx.text_edit_focused() || Popup::is_any_open(ctx);
+        });
+        if search {
+            self.app.search(&screen.station, &screen.text);
+        }
+        let Some(found) = &self.app.search else {
+            return;
+        };
+        if let Some(error) = &found.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if found.asking {
+            ui.spinner();
+            return;
+        }
+        if found.found.is_empty() {
+            if found.error.is_none() {
+                let today = found.text.is_empty();
+                ui.label(if today {
+                    "Nothing found: no study of today."
+                } else {
+                    "Nothing found."
+                });
+            }
+            return;
+        }
+        ui.weak(format!(
+            "Studies are copied to {}",
+            self.app.received().display()
+        ));
+        let mut retrieve = None;
+        let heads = [
+            "",
+            "Date",
+            "Kind",
+            "Patient",
+            "Patient ID",
+            "Accession",
+            "Study",
+            "Objects",
+            "",
+        ];
+        let port = self.app.config.listen_port;
+        table(ui, "studies", &heads, found.found.len(), |ui, i| {
+            let study = &found.found[i];
+            ui.push_id(&study.uid, |ui| {
+                ui.add_enabled_ui(!study.busy, |ui| {
+                    ui.horizontal(|ui| {
+                        let get = ui.button("Get").on_hover_text(
+                            "C-GET: over the connection of this program, uncompressed objects only",
+                        );
+                        if get.clicked() {
+                            retrieve = Some((i, Way::Get));
+                        }
+                        let to_here = ui.button("Move").on_hover_text(format!(
+                            "C-MOVE: the archive sends them to {}, port {port}. It has to know \
+                             this address",
+                            found.station
+                        ));
+                        if to_here.clicked() {
+                            retrieve = Some((i, Way::Move));
+                        }
+                    });
+                });
+            });
+            for value in [
+                &study.date,
+                &study.modality,
+                &study.patient,
+                &study.patient_id,
+                &study.accession,
+                &study.description,
+                &study.objects,
+            ] {
+                ui.add(Label::new(value).extend());
+            }
+            match &study.result {
+                _ if study.busy => {
+                    ui.spinner();
+                }
+                Some(Ok(text)) => {
+                    ui.add(Label::new(text).extend());
+                }
+                Some(Err(text)) => {
+                    let text = RichText::new(text).color(ui.visuals().error_fg_color);
+                    ui.add(Label::new(text).extend());
+                }
+                None => {}
+            }
+        });
+        if let Some((index, way)) = retrieve {
+            self.app.retrieve(index, way);
+        }
+    }
+
     fn worklist(&mut self, ui: &mut Ui) {
         ui.take_available_height(); // so that the panel keeps its size
         if self.app.worklist.is_empty() {
@@ -280,6 +452,12 @@ impl Window {
             return;
         }
         let mut run = None;
+        let mut priors = None;
+        let archives = self.app.config.stations.iter();
+        let archives: Vec<&str> = archives
+            .filter(|s| !s.pacs.is_empty())
+            .map(|s| s.ae_title.as_str())
+            .collect();
         let text = if self.step_by_step {
             "Start exam"
         } else {
@@ -298,10 +476,22 @@ impl Window {
         table(ui, "orders", &heads, self.app.worklist.len(), |ui, i| {
             let order = &self.app.worklist[i];
             // by its key: a click or key is for this exam, not for the one that takes its place
-            let button = ui.push_id((&order.station, &order.key), |ui| ui.button(text));
-            if button.inner.clicked() {
-                run = Some(i);
-            }
+            ui.push_id((&order.station, &order.key), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(text).clicked() {
+                        run = Some(i);
+                    }
+                    if archives.contains(&order.station.as_str())
+                        && !order.patient_id.is_empty()
+                        && ui
+                            .button("Priors")
+                            .on_hover_text("What the PACS has of this patient")
+                            .clicked()
+                    {
+                        priors = Some(i);
+                    }
+                });
+            });
             let mut stations = self.app.config.stations.iter();
             let sends_files =
                 stations.any(|s| s.ae_title == order.station && !s.templates.is_empty());
@@ -325,6 +515,12 @@ impl Window {
         if let Some(index) = run {
             self.app.run_order(index, self.step_by_step);
             self.follow_latest();
+        }
+        if let Some(index) = priors {
+            let order = &self.app.worklist[index];
+            let (id, station) = (order.patient_id.clone(), order.station.clone());
+            self.app.priors(index);
+            self.open_archive(id, station);
         }
     }
 
@@ -422,24 +618,41 @@ impl Window {
             });
     }
 
-    /// Asks before an exam goes to a system that may be a real one.
+    /// Asks before anything goes to or comes from a system that may be a real one.
     fn question(&mut self, ctx: &Context) {
-        let Some((names, about)) = self.app.question() else {
+        let Some((names, about, purpose)) = self.app.question() else {
             return;
         };
         let mut answer = None;
         let modal = Modal::new(Id::unique("question")).show(ctx, |ui| {
             ui.set_width(380.0);
             let names = names.join(" and ");
-            ui.heading(format!("Send a simulated exam to {names}?"));
+            let (question, consequence, yes) = match purpose {
+                Purpose::Send => (
+                    format!("Send a simulated exam to {names}?"),
+                    "The exam would be kept there among those of real patients.",
+                    "Send",
+                ),
+                Purpose::Print => (
+                    format!("Print a simulated exam on {names}?"),
+                    "The film may be taken for one of a real patient.",
+                    "Print",
+                ),
+                Purpose::Retrieve => (
+                    format!("Copy this study from {names}?"),
+                    "It may be of a real patient, and would be kept on this computer until \
+                     somebody deletes it.",
+                    "Copy",
+                ),
+            };
+            ui.heading(question);
             ui.strong(about);
             ui.label(format!(
-                "{names}: not marked as a test system in the settings. The exam would be kept \
-                 there among those of real patients."
+                "{names}: not marked as a test system in the settings. {consequence}"
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Send").clicked() {
+                if ui.button(yes).clicked() {
                     answer = Some(true);
                 }
                 let cancel = ui.button("Cancel");
@@ -473,7 +686,7 @@ impl Window {
             stations(ui, settings);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let label = ui.label("Port of this computer for commitment results:");
+                let label = ui.label("Port of this computer for commitment results and studies:");
                 ui.add(DragValue::new(&mut settings.draft.listen_port))
                     .labelled_by(label.id);
             });
@@ -550,7 +763,8 @@ fn state(entry: &Entry) -> &'static str {
     }
 }
 
-/// The next step of an exam first, and why the last one failed.
+/// The next step of an exam first, then what else can be done with it, and what came of the last
+/// action.
 fn actions(ui: &mut Ui, entry: &Entry, follow: bool) -> Option<Action> {
     if entry.doing.is_some() {
         ui.spinner();
@@ -564,8 +778,10 @@ fn actions(ui: &mut Ui, entry: &Entry, follow: bool) -> Option<Action> {
             Action::Store => "Store",
             Action::Complete => "Complete",
             Action::Discontinue => "Discontinue",
+            Action::Notify => "Tell the RIS",
             Action::Commit => "Ask for commitment",
             Action::Finish => "Finish",
+            Action::Print(_) | Action::Export => continue, // not steps
         };
         let button = if action == Action::Discontinue {
             ui.add_space(16.0); // it cannot be undone
@@ -582,6 +798,26 @@ fn actions(ui: &mut Ui, entry: &Entry, follow: bool) -> Option<Action> {
         if button.clicked() {
             chosen = Some(action);
         }
+    }
+    // never the default of the Enter key: film costs money
+    for action in entry.extras() {
+        let (text, hover) = match action {
+            Action::Print(index) if entry.printers.len() > 1 => (
+                format!("Print on {}", entry.printers[index]),
+                "Print the images",
+            ),
+            Action::Print(_) => ("Print".into(), "Print the images"),
+            _ => (
+                "Export".into(),
+                "Write the objects and a DICOMDIR to a folder, as on a CD for the patient",
+            ),
+        };
+        if ui.button(text).on_hover_text(hover).clicked() {
+            chosen = Some(action);
+        }
+    }
+    if let Some(note) = &entry.note {
+        ui.label(note);
     }
     if let Some(error) = &entry.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -626,7 +862,9 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
                 "Port",
                 "AE title",
                 "MPPS (RIS)",
+                "Availability (RIS)",
                 "Commitment (PACS)",
+                "Printer",
                 "Test system",
                 "",
             ],
@@ -645,8 +883,10 @@ fn systems(ui: &mut Ui, settings: &mut Settings, app: &mut App) {
             field(ui, &mut peer.ae_title, 130.0, heads[3]);
             for (value, head) in [
                 (&mut peer.mpps, heads[4]),
-                (&mut peer.commitment, heads[5]),
-                (&mut peer.test_system, heads[6]),
+                (&mut peer.availability, heads[5]),
+                (&mut peer.commitment, heads[6]),
+                (&mut peer.printer, heads[7]),
+                (&mut peer.test_system, heads[8]),
             ] {
                 ui.add(Checkbox::without_text(value)).labelled_by(head);
             }

@@ -8,10 +8,12 @@ use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
-use dicom_ul::association::server::ServerAssociationOptions;
+use dicom_ul::association::server::{Negotiation, ServerAssociationOptions};
+use dicom_ul::pdu::RequestorRoles;
 use modality_emulator::config::{Config, Remote, Station};
 use modality_emulator::dimse::{
     Connection, Dataset, Operation, command_field, decode_data, encode_data, request, response,
+    uid_of,
 };
 use modality_emulator::scp::{Event, Listener};
 use modality_emulator::scu::Peer;
@@ -94,20 +96,56 @@ pub type Reply = (Dataset, Option<Dataset>);
 
 /// A RIS or PACS that answers each message with what `answer` returns. It speaks Implicit VR.
 pub fn fake_peer(
-    mut answer: impl FnMut(&Dataset, Option<Dataset>) -> Vec<Reply> + Send + 'static,
+    answer: impl FnMut(&Dataset, Option<Dataset>) -> Vec<Reply> + Send + 'static,
 ) -> u16 {
-    const SYNTAX: &str = uids::IMPLICIT_VR_LITTLE_ENDIAN;
+    let mut answer = answer;
+    raw_peer(move |command, data| {
+        let data = data.map(|d| decode_data(&d, SYNTAX).unwrap());
+        let replies = answer(command, data).into_iter();
+        let encode = |d: Dataset| encode_data(&d, SYNTAX).unwrap();
+        replies.map(|(c, d)| (c, d.map(encode))).collect()
+    })
+}
+
+/// An archive that gives its objects, as they are, over the association that asks for them.
+pub fn fake_archive(
+    answer: impl Fn(&Dataset) -> Vec<(Dataset, Option<Vec<u8>>)> + Send + 'static,
+) -> u16 {
+    raw_peer(move |command, _| answer(command))
+}
+
+const SYNTAX: &str = uids::IMPLICIT_VR_LITTLE_ENDIAN;
+
+struct Consent;
+
+impl Negotiation for Consent {
+    fn negotiate_roles(&self, _class: &str, scu: bool, scp: bool) -> Option<RequestorRoles> {
+        Some(RequestorRoles { scu, scp })
+    }
+}
+
+fn raw_peer(
+    mut answer: impl FnMut(&Dataset, Option<Vec<u8>>) -> Vec<(Dataset, Option<Vec<u8>>)>
+    + Send
+    + 'static,
+) -> u16 {
     let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = socket.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in socket.incoming() {
             let mut options = ServerAssociationOptions::new()
                 .accept_any()
+                .with_negotiation(Consent)
                 .with_transfer_syntax(SYNTAX);
             for class in [
                 uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND,
                 uids::MODALITY_PERFORMED_PROCEDURE_STEP,
+                uids::INSTANCE_AVAILABILITY_NOTIFICATION,
                 uids::STORAGE_COMMITMENT_PUSH_MODEL,
+                uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND,
+                uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE,
+                uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET,
+                uids::BASIC_GRAYSCALE_PRINT_MANAGEMENT_META,
                 uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
                 uids::CT_IMAGE_STORAGE,
                 uids::TWELVE_LEAD_ECG_WAVEFORM_STORAGE,
@@ -122,11 +160,14 @@ pub fn fake_peer(
             };
             let mut connection = Connection::new(association);
             while let Ok(Some(message)) = connection.receive() {
-                let data = message.data.map(|d| decode_data(&d, SYNTAX).unwrap());
-                for (command, data) in answer(&message.command, data) {
-                    let data = data.map(|d| encode_data(&d, SYNTAX).unwrap());
+                for (command, data) in answer(&message.command, message.data) {
+                    // an object goes through the context of its own class
+                    let class = uid_of(&command, tags::AFFECTED_SOP_CLASS_UID).unwrap_or_default();
+                    let mut contexts = connection.association.presentation_contexts().iter();
+                    let own = contexts.find(|c| c.abstract_syntax == class);
+                    let context_id = own.map_or(message.context_id, |c| c.id);
                     connection
-                        .send(message.context_id, &command, data.as_deref())
+                        .send(context_id, &command, data.as_deref())
                         .unwrap();
                 }
             }
@@ -243,9 +284,76 @@ pub fn report(asked: &Dataset, lose_last: bool) -> Reply {
 
 const SCHEDULED_STEP: Tag = tags::SCHEDULED_PROCEDURE_STEP_SEQUENCE;
 
+/// What an archive returns for a study of the patient of `worklist_item`.
+pub fn study(uid: &str, date: &str, patient_id: &str, accession: &str) -> Dataset {
+    let text = |tag, vr, value: &str| DataElement::new(tag, vr, PrimitiveValue::from(value));
+    Dataset::from_element_iter([
+        text(tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192"),
+        text(tags::STUDY_INSTANCE_UID, VR::UI, uid),
+        text(tags::STUDY_DATE, VR::DA, date),
+        text(tags::STUDY_TIME, VR::TM, "0915"),
+        text(tags::MODALITIES_IN_STUDY, VR::CS, "CT\\SR"),
+        text(tags::STUDY_DESCRIPTION, VR::LO, "Old thorax"),
+        text(tags::PATIENT_NAME, VR::PN, "SECRET^NAME"),
+        text(tags::PATIENT_ID, VR::LO, patient_id),
+        text(tags::ACCESSION_NUMBER, VR::SH, accession),
+        text(tags::NUMBER_OF_STUDY_RELATED_INSTANCES, VR::IS, "1"),
+    ])
+}
+
+/// Whether a study has what was asked for. A name may end with a star.
+fn matches_study(asked: &Dataset, study: &Dataset) -> bool {
+    let keys = [
+        tags::STUDY_DATE,
+        tags::PATIENT_NAME,
+        tags::PATIENT_ID,
+        tags::ACCESSION_NUMBER,
+    ];
+    keys.iter().all(|&tag| {
+        let (asked, has) = (text(asked, tag), text(study, tag));
+        match asked.strip_suffix('*') {
+            Some(start) => has.starts_with(&start.replace('*', "^")),
+            None => asked.is_empty() || asked == has,
+        }
+    })
+}
+
+/// The last answer to a retrieval: this many objects were sent.
+fn sent(command: &Dataset, count: u16) -> Reply {
+    let mut answer = response(command, 0).unwrap();
+    answer.put(DataElement::new(
+        tags::NUMBER_OF_COMPLETED_SUBOPERATIONS,
+        VR::US,
+        PrimitiveValue::from(count),
+    ));
+    (answer, None)
+}
+
+/// A film with room for twenty images.
+pub fn film(command: &Dataset) -> Reply {
+    let place = |n: usize| {
+        Dataset::from_element_iter([
+            uid_element(
+                tags::REFERENCED_SOP_CLASS_UID,
+                uids::BASIC_GRAYSCALE_IMAGE_BOX,
+            ),
+            uid_element(tags::REFERENCED_SOP_INSTANCE_UID, &format!("2.25.{n}")),
+        ])
+    };
+    let places: Vec<Dataset> = (1..=20).map(place).collect();
+    let data = Dataset::from_element_iter([DataElement::new(
+        tags::REFERENCED_IMAGE_BOX_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(places),
+    )]);
+    (response(command, 0).unwrap(), Some(data))
+}
+
 /// How the hospital behaves: what it answers with, and whether it loses the last object.
 pub struct Hospital {
     pub items: Vec<Dataset>,
+    /// What the archive has of earlier. Each study has one object, with the UID 2.25.5.
+    pub studies: Vec<Dataset>,
     pub status: fn(u16) -> u16,
     pub lose_last: bool,
     /// Never says what became of a commitment request.
@@ -256,6 +364,11 @@ impl Default for Hospital {
     fn default() -> Self {
         Hospital {
             items: vec![worklist_item("ISO_IR 192", "SECRET^NAME")],
+            studies: vec![
+                study("2.25.901", "20190102", "SIM-0001", "OLD1"),
+                study("2.25.902", "20190304", "SIM-0001", "OLD2"),
+                study("2.25.903", "20190203", "SIM-0002", "OLD3"),
+            ],
             status: |_| 0,
             lose_last: false,
             silent: false,
@@ -276,7 +389,28 @@ pub fn hospital(hospital: Hospital) -> (u16, Receiver<u16>) {
         sender.send(field).unwrap();
         let status = (hospital.status)(field);
         let mut replies: Vec<Reply> = Vec::new();
-        if field == Operation::CFind as u16 && status == 0 {
+        let is = |operation: Operation| field == operation as u16 && status == 0;
+        let level = |d: &Dataset| d.get(tags::QUERY_RETRIEVE_LEVEL).is_some();
+        if is(Operation::CFind) && data.as_ref().is_some_and(level) {
+            let asked = data.as_ref().unwrap();
+            let studies = hospital.studies.iter();
+            let found = studies.filter(|study| matches_study(asked, study));
+            replies.extend(found.map(|s| (response(command, 0xFF00).unwrap(), Some(s.clone()))));
+        } else if is(Operation::CGet) {
+            let class = uids::CT_IMAGE_STORAGE;
+            let object = Dataset::from_element_iter([
+                uid_element(tags::SOP_CLASS_UID, class),
+                uid_element(tags::SOP_INSTANCE_UID, "2.25.5"),
+            ]);
+            let store = request(Operation::CStore, 9, class, Some("2.25.5"));
+            return vec![(store, Some(object)), sent(command, 1)];
+        } else if is(Operation::CMove) {
+            return vec![sent(command, 1)];
+        } else if is(Operation::NCreate)
+            && uid_of(command, tags::AFFECTED_SOP_CLASS_UID).unwrap() == uids::BASIC_FILM_BOX
+        {
+            return vec![film(command)];
+        } else if is(Operation::CFind) {
             let asked = item(data.as_ref().unwrap(), SCHEDULED_STEP);
             let matches = |i: &&Dataset| {
                 let step = item(i, SCHEDULED_STEP);
@@ -291,8 +425,9 @@ pub fn hospital(hospital: Hospital) -> (u16, Receiver<u16>) {
             replies.extend(hospital.items.iter().filter(matches).map(found));
         }
         replies.push((response(command, status).unwrap(), None));
-        if field == Operation::NAction as u16 && status == 0 && !hospital.silent {
-            replies.push(report(&data.unwrap(), hospital.lose_last));
+        // printing has no data in its action
+        if let Some(data) = data.filter(|_| is(Operation::NAction) && !hospital.silent) {
+            replies.push(report(&data, hospital.lose_last));
         }
         replies
     });

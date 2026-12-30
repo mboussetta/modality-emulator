@@ -201,6 +201,30 @@ const STORAGE_CLASSES: &[&str] = &[
     "501.4", "501.5", "501.6", "601.1", "601.2", "601.3", "601.4", "601.5",
 ];
 
+/// Those to propose where only 127 fit: without the trial ones and what hospitals seldom keep, such
+/// as the newest of radiotherapy, scans of baggage and materials, and brain waves.
+pub(crate) fn usual_storage_classes() -> impl Iterator<Item = String> {
+    const GROUPS: [&str; 19] = [
+        "9.5.", "9.6.", "9.7.", "9.8.", "9.100.", "68.", "78.", "79.", "80.", "81.", "82.",
+        "88.74", "88.75", "200.", "201.", "501.", "601.", "66.6", "66.7",
+    ];
+    const OTHERS: [&str; 14] = [
+        "8", "9", "9.1", "10", "11", "12.3", "66.8", "77.1", "77.2", "88.1", "88.2", "88.3",
+        "88.4", "129",
+    ];
+    let new_radiotherapy = |class: &str| {
+        class
+            .strip_prefix("481.")
+            .is_some_and(|number| number.len() > 1)
+    };
+    let usual = move |class: &&&str| {
+        let seldom = GROUPS.iter().any(|group| class.starts_with(group));
+        !seldom && !OTHERS.contains(class) && !new_radiotherapy(class)
+    };
+    let classes = STORAGE_CLASSES.iter().filter(usual);
+    classes.map(|class| format!("{STORAGE_PREFIX}{class}"))
+}
+
 fn is_storage(sop_class: &str) -> bool {
     let class = sop_class.strip_prefix(STORAGE_PREFIX);
     class.is_some_and(|class| STORAGE_CLASSES.contains(&class))
@@ -289,7 +313,7 @@ fn answer(
 }
 
 /// Stores the object of a C-STORE request. Gives the status to answer.
-fn keep(
+pub(crate) fn keep(
     message: &Message,
     context: Option<&PresentationContextNegotiated>,
     peer: &str,
@@ -436,6 +460,24 @@ mod tests {
         assert!(is_storage(uids::X_RAY_RADIATION_DOSE_SR_STORAGE));
         assert!(!is_storage(uids::STORAGE_COMMITMENT_PUSH_MODEL));
         assert!(!is_storage(uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND));
+    }
+
+    /// One of the 128 presentation contexts is for the retrieval itself.
+    #[test]
+    fn the_usual_classes_fit_in_one_association() {
+        let usual: Vec<String> = usual_storage_classes().collect();
+        assert!((120..=127).contains(&usual.len()), "{}", usual.len());
+        for class in [
+            uids::CT_IMAGE_STORAGE,
+            uids::RT_PLAN_STORAGE,
+            uids::RT_IMAGE_STORAGE,
+            uids::CARDIAC_ELECTROPHYSIOLOGY_WAVEFORM_STORAGE,
+            uids::OPHTHALMIC_TOMOGRAPHY_IMAGE_STORAGE,
+            uids::ENCAPSULATED_PDF_STORAGE,
+            uids::X_RAY_RADIATION_DOSE_SR_STORAGE,
+        ] {
+            assert!(usual.iter().any(|c| c == class), "{class}");
+        }
     }
 
     #[test]

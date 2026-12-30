@@ -329,7 +329,8 @@ fn a_usual_exam_of_every_kind_can_be_made() {
     let codes: Vec<_> = KINDS.iter().map(|kind| kind.code).collect();
     assert_eq!(codes.len(), 22, "{codes:?}");
     for kind in &KINDS {
-        let (_, made) = usual("usual", kind.code);
+        let (exam, made) = usual("usual", kind.code);
+        exam.export(&exam.dir().join("disc")).unwrap(); // tests/dciodvfy.sh checks this too
         let mut uids: Vec<_> = made
             .iter()
             .map(|o| text(o, tags::SOP_INSTANCE_UID))

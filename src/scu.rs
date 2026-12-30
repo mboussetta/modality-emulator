@@ -28,7 +28,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to keep an association open for the result of a storage commitment request.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ITEMS: usize = 10_000;
-/// Longest worklist answer in all, in bytes.
+/// Longest answer to a query in all, in bytes.
 const MAX_ANSWERS: usize = 16 * 1024 * 1024;
 /// Presentation context IDs are the odd numbers of one byte.
 const MAX_CONTEXTS: usize = 128;
@@ -42,14 +42,24 @@ pub struct Peer {
 }
 
 /// A SOP class with the transfer syntaxes to propose for it.
-type Proposal = (String, Vec<String>);
-type Client = Connection<ClientAssociation<TcpStream>, TcpStream>;
+pub(crate) type Proposal = (String, Vec<String>);
+pub(crate) type Client = Connection<ClientAssociation<TcpStream>, TcpStream>;
 
 fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Client> {
+    connect_as(calling, peer, proposals, &[])
+}
+
+/// Connects. Of the classes in `received`, which come after the others, the peer sends objects.
+pub(crate) fn connect_as(
+    calling: &str,
+    peer: &Peer,
+    proposals: &[Proposal],
+    received: &[Proposal],
+) -> Result<Client> {
+    let count = proposals.len() + received.len();
     ensure!(
-        proposals.len() <= MAX_CONTEXTS,
-        "{} different kinds of file, but one association carries at most {MAX_CONTEXTS}",
-        proposals.len()
+        count <= MAX_CONTEXTS,
+        "{count} different kinds of file, but one association carries at most {MAX_CONTEXTS}"
     );
     let mut options = ClientAssociationOptions::new()
         .calling_ae_title(calling)
@@ -57,8 +67,11 @@ fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Client>
         .connection_timeout(CONNECT_TIMEOUT)
         .read_timeout(ANSWER_TIMEOUT)
         .write_timeout(ANSWER_TIMEOUT);
-    for (sop_class, syntaxes) in proposals {
+    for (sop_class, syntaxes) in proposals.iter().chain(received) {
         options = options.with_presentation_context(sop_class.clone(), syntaxes.clone());
+    }
+    for (sop_class, _) in received {
+        options = options.with_role_selection(sop_class.clone(), false, true);
     }
     let mut association = options
         .establish((peer.host.as_str(), peer.port))
@@ -78,7 +91,7 @@ fn connect(calling: &str, peer: &Peer, proposals: &[Proposal]) -> Result<Client>
 pub(crate) type Link = (Client, u8, String);
 
 /// Connects for one service. Gives the presentation context and its transfer syntax too.
-fn connect_for(calling: &str, peer: &Peer, sop_class: &str) -> Result<Link> {
+pub(crate) fn connect_for(calling: &str, peer: &Peer, sop_class: &str) -> Result<Link> {
     let syntaxes = UNCOMPRESSED.map(str::to_owned).to_vec();
     let connection = connect(calling, peer, &[(sop_class.to_owned(), syntaxes)])?;
     let context = connection.association.presentation_contexts().first();
@@ -181,32 +194,40 @@ impl Query {
 /// Modality Worklist: the scheduled exams that match.
 pub fn worklist(calling: &str, peer: &Peer, query: &Query) -> Result<Vec<Dataset>> {
     let class = uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND;
+    find(calling, peer, class, &query.keys())
+}
+
+/// C-FIND: everything that matches the keys.
+pub(crate) fn find(
+    calling: &str,
+    peer: &Peer,
+    class: &str,
+    keys: &Dataset,
+) -> Result<Vec<Dataset>> {
     let (mut connection, context_id, syntax) = connect_for(calling, peer, class)?;
     let command = request(Operation::CFind, connection.next_message_id(), class, None);
-    let keys = encode_data(&query.keys(), &syntax)?;
+    let keys = encode_data(keys, &syntax)?;
     connection.send(context_id, &command, Some(&keys))?;
     let (mut items, mut size) = (Vec::new(), 0);
     loop {
         let answer = connection.answer_to(&command)?;
         match u16_of(&answer.command, tags::STATUS)? {
             0xFF00 | 0xFF01 => {
-                ensure!(items.len() < MAX_ITEMS, "more than {MAX_ITEMS} exams match");
-                let data = answer
-                    .data
-                    .context("the peer sent an empty worklist item")?;
+                ensure!(items.len() < MAX_ITEMS, "more than {MAX_ITEMS} match");
+                let data = answer.data.context("the peer sent an empty match")?;
                 size += data.len();
-                ensure!(size <= MAX_ANSWERS, "the worklist is too large");
+                ensure!(size <= MAX_ANSWERS, "the answer is too large");
                 items.push(decode_data(&data, &syntax)?);
             }
             0 => break,
-            status => bail!("the worklist query failed with status {status:04X}H"),
+            status => bail!("the query failed with status {status:04X}H"),
         }
     }
     let _ = connection.association.release();
     Ok(items)
 }
 
-/// The answer to a message about a procedure step. An error instead means that there is no answer,
+/// The answer to what a system was told. An error instead means that there is no answer,
 /// so the peer may have done what it was told.
 pub(crate) struct Verdict {
     pub status: u16,
@@ -225,14 +246,14 @@ pub(crate) fn connect_for_steps(calling: &str, peer: &Peer) -> Result<Link> {
     connect_for(calling, peer, uids::MODALITY_PERFORMED_PROCEDURE_STEP)
 }
 
-/// Sends one N-CREATE or N-SET about a performed procedure step.
-pub(crate) fn procedure_step(
+/// Sends one N-CREATE or N-SET.
+pub(crate) fn tell(
     (mut connection, context_id, syntax): Link,
     operation: Operation,
+    class: &str,
     sop_instance: &str,
     data: &Dataset,
 ) -> Result<Verdict> {
-    let class = uids::MODALITY_PERFORMED_PROCEDURE_STEP;
     let id = connection.next_message_id();
     let command = request(operation, id, class, Some(sop_instance));
     let answer = connection.call(context_id, &command, Some(&encode_data(data, &syntax)?))?;

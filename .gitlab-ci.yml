@@ -9,10 +9,11 @@ linux:
   stage: build
   script:
     - rustup component add clippy rustfmt
-    - apt-get update && apt-get install -y --no-install-recommends dcmtk
+    - apt-get update && apt-get install -y --no-install-recommends dcmtk python3-pip
+    - pip install --break-system-packages pydicom==3.0.2 pynetdicom==3.0.4 # Debian does not have it
     - cargo fmt --check
     - cargo clippy --locked --all-targets -- -D warnings
-    # the ignored tests exchange messages with DCMTK
+    # the ignored tests exchange messages with DCMTK and pynetdicom
     - cargo test --locked -- --include-ignored
     - cargo build --locked --release
   artifacts:

@@ -1,16 +1,19 @@
 //! The command-line program, for automated tests. Prints states and UIDs, never who the patient is:
 //! no names, patient IDs or birth dates.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use dicom_core::Tag;
 use dicom_dictionary_std::tags;
+use modality_emulator::archive::{self, Keys, Retrieved, Selection};
 use modality_emulator::dimse::Dataset;
-use modality_emulator::scp::Listener;
+use modality_emulator::print;
+use modality_emulator::scp::{Event, Listener};
 use modality_emulator::scu::{self, Peer, Query};
 use modality_emulator::workflow::{Exam, ImageState, check_templates};
 
@@ -20,7 +23,15 @@ Emulates DICOM imaging equipment, for testing a RIS or PACS. Use it with test sy
   modality-emulator-cli echo PEER [--station AE]
   modality-emulator-cli worklist PEER [--station AE] [filters]
   modality-emulator-cli store PEER FILE... [--station AE]
+  modality-emulator-cli print PEER FILE... [--station AE]
+  modality-emulator-cli query PEER [--patient-id ID] [--name NAME] [--accession N] [--date DATE]
+                              [--modality CT] [--study UID [--series UID]] [--station AE]
+  modality-emulator-cli get PEER --study UID [--series UID [--image UID]] [--dir DIR]
+                            [--station AE]
+  modality-emulator-cli move PEER --study UID [--series UID [--image UID]] --listen PORT
+                             [--dir DIR] [--station AE]
   modality-emulator-cli exam --worklist PEER [--mpps PEER] [--store PEER] [--commit PEER]
+                             [--notify PEER] [--print PEER] [--export DIR]
                              [--station AE] [filters] [--discontinue]
                              [--images N | --template PATH] [--no-reports]
                              [--listen PORT] [--timeout SECONDS] [--dir DIR]
@@ -30,7 +41,12 @@ A PEER is written AE@host:port, such as PACS@192.0.2.10:11112.
 exam runs the first exam of the worklist that matches, with synthetic objects of its modality (CT,
 MR, CR, DX, MG, IO, PX, RF, XA, US, IVUS, ECG, EPS, HD, NM, PT, ES, XC, OP, OPT, DOC; plain images
 for others): it changes that order and adds objects to that patient. Steps without a peer are left
-out. store sends files as they are.
+out. store and print send files as they are.
+
+query lists the studies of an archive, or the series of the study that is given, or the objects of
+the series that is given. get copies objects over its own connection (C-GET); move has the archive
+send them to this station (C-MOVE), which the archive has to know. They may be of real patients:
+the files are kept until you delete them.
   --station AE       AE title to use; the worklist is asked for its exams (default MODALITY)
   --any-station      ask the worklist for the exams of every station
   --modality CT      only this modality
@@ -41,10 +57,20 @@ out. store sends files as they are.
   --no-reports       no dose report, echo report or PDF after the images
   --template PATH    send this DICOM file, or all those in this folder, in place of images: with the
                      patient of the exam and new UIDs. Text that is part of the pixels stays
+  --notify PEER      tell this RIS which objects the archive has (Instance Availability Notification)
+  --print PEER       print the images on this printer after the exam
+  --export DIR       write the objects and a DICOMDIR to this new folder after the exam
   --discontinue      stop the exam after the images instead of completing it
-  --listen PORT      where the archive can deliver the storage commitment result
+  --listen PORT      where the archive can deliver the storage commitment result, or the objects of
+                     move
   --timeout SECONDS  how long to wait for that result (default 60)
-  --dir DIR          where to keep the exams (default: exams)
+  --dir DIR          where to keep the exams (default: exams), or what get and move copy (default:
+                     received)
+  --name NAME        family^given name of the patient; * stands for any text
+  --patient-id ID    only the studies of this patient
+  --study UID        the study to list or to copy, as query shows it
+  --series UID       only this series of the study
+  --image UID        only this object of the series
 
 Exit codes: 0 success, 1 failure, 2 wrong arguments.";
 
@@ -68,7 +94,9 @@ impl Args {
             let value = if FLAGS.contains(&arg.as_str()) {
                 String::new()
             } else {
+                // an empty one comes from a variable that is not set, and would mean anything
                 args.next()
+                    .filter(|value| !value.trim().is_empty())
                     .with_context(|| format!("{arg} needs a value"))?
             };
             ensure!(
@@ -96,18 +124,26 @@ impl Args {
         self.option(name).map(peer).transpose()
     }
 
+    fn own(&self, name: &str) -> Option<String> {
+        self.option(name).map(str::to_owned)
+    }
+
+    fn given(&self, name: &str) -> Result<Option<u16>> {
+        let given = self.option(name);
+        given.map(|_| self.number(name, 0)).transpose()
+    }
+
     fn station(&self) -> &str {
         self.option("--station").unwrap_or("MODALITY")
     }
 
     fn query(&self) -> Query {
-        let own = |name| self.option(name).map(str::to_owned);
         let any = self.option("--any-station").is_some();
         Query {
             station: (!any).then(|| self.station().to_owned()),
-            modality: own("--modality"),
-            date: own("--date"),
-            accession: own("--accession"),
+            modality: self.own("--modality"),
+            date: self.own("--date"),
+            accession: self.own("--accession"),
         }
     }
 }
@@ -132,7 +168,19 @@ enum Command {
     Echo(Peer, Args),
     Worklist(Peer, Args),
     Store(Peer, Args),
+    Print(Peer, Args),
+    Query(Peer, Args, Keys),
+    Retrieve(Retrieval),
     Exam(Box<ExamPlan>),
+}
+
+struct Retrieval {
+    station: String,
+    archive: Peer,
+    what: Selection,
+    /// Where the archive sends it, or none if it comes over the connection that asks.
+    listen: Option<u16>,
+    dir: PathBuf,
 }
 
 struct ExamPlan {
@@ -142,6 +190,9 @@ struct ExamPlan {
     mpps: Option<Peer>,
     store: Option<Peer>,
     commit: Option<Peer>,
+    notify: Option<Peer>,
+    print: Option<Peer>,
+    export: Option<PathBuf>,
     images: Option<u16>,
     reports: bool,
     template: Option<PathBuf>,
@@ -159,9 +210,22 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
         "--date",
         "--accession",
     ];
+    const RETRIEVAL: [&str; 5] = ["--station", "--study", "--series", "--image", "--dir"];
     let name = args.next().context("no command")?;
     let known: Vec<&str> = match name.as_str() {
-        "echo" | "store" => vec!["--station"],
+        "echo" | "store" | "print" => vec!["--station"],
+        "query" => vec![
+            "--station",
+            "--patient-id",
+            "--name",
+            "--accession",
+            "--date",
+            "--modality",
+            "--study",
+            "--series",
+        ],
+        "get" => RETRIEVAL.to_vec(),
+        "move" => [&RETRIEVAL[..], &["--listen"]].concat(),
         "worklist" => FILTERS.to_vec(),
         "exam" => [
             &FILTERS[..],
@@ -170,6 +234,9 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 "--mpps",
                 "--store",
                 "--commit",
+                "--notify",
+                "--print",
+                "--export",
                 "--images",
                 "--no-reports",
                 "--template",
@@ -198,17 +265,14 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             mpps: args.peer("--mpps")?,
             store: args.peer("--store")?,
             commit: args.peer("--commit")?,
-            images: args
-                .option("--images")
-                .map(|_| args.number("--images", 0))
-                .transpose()?,
+            notify: args.peer("--notify")?,
+            print: args.peer("--print")?,
+            export: args.option("--export").map(PathBuf::from),
+            images: args.given("--images")?,
             reports: args.option("--no-reports").is_none(),
             template: args.option("--template").map(PathBuf::from),
             discontinue: args.option("--discontinue").is_some(),
-            listen: args
-                .option("--listen")
-                .map(|_| args.number("--listen", 0))
-                .transpose()?,
+            listen: args.given("--listen")?,
             timeout: Duration::from_secs(args.number("--timeout", 60)?.into()),
             dir: args.option("--dir").unwrap_or("exams").into(),
         };
@@ -223,29 +287,84 @@ fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
         if let Some(path) = &plan.template {
             ensure!(path.exists(), "there is no {}", path.display());
         }
-        ensure!(
-            plan.commit.is_none() || plan.store.is_some(),
-            "--commit needs --store"
-        );
-        ensure!(
-            plan.commit.is_none() || plan.images != Some(0),
-            "--commit needs images"
-        );
+        for (option, given, needs_store) in [
+            ("--commit", plan.commit.is_some(), true),
+            ("--notify", plan.notify.is_some(), true),
+            ("--print", plan.print.is_some(), false),
+            ("--export", plan.export.is_some(), false),
+        ] {
+            ensure!(!given || plan.images != Some(0), "{option} needs images");
+            ensure!(
+                !given || !needs_store || plan.store.is_some(),
+                "{option} needs --store"
+            );
+        }
+        // before the RIS hears of an exam that cannot be finished as asked
+        if let Some(path) = &plan.export {
+            ensure!(!path.exists(), "{} exists already", path.display());
+        }
         return Ok(Command::Exam(Box::new(plan)));
     }
     ensure!(!args.values.is_empty(), "{name} needs a PEER");
     let peer = peer(&args.values.remove(0))?;
+    let takes_files = matches!(name.as_str(), "store" | "print");
     ensure!(
-        args.values.is_empty() != (name == "store"),
-        if name == "store" {
-            "store needs files"
-        } else {
-            "too many arguments"
-        }
+        !takes_files || !args.values.is_empty(),
+        "{name} needs files"
+    );
+    ensure!(
+        takes_files || args.values.is_empty(),
+        "too many arguments for {name}"
     );
     Ok(match name.as_str() {
         "echo" => Command::Echo(peer, args),
         "store" => Command::Store(peer, args),
+        "print" => Command::Print(peer, args),
+        "query" => {
+            let keys = Keys {
+                patient_name: args.own("--name"),
+                patient_id: args.own("--patient-id"),
+                accession: args.own("--accession"),
+                date: args.own("--date"),
+                modality: args.own("--modality"),
+                study: args.own("--study"),
+                series: args.own("--series"),
+            };
+            ensure!(
+                args.options.iter().any(|(option, _)| option != "--station"),
+                "query needs something to look for"
+            );
+            ensure!(
+                keys.series.is_none() || keys.study.is_some(),
+                "--series needs --study"
+            );
+            Command::Query(peer, args, keys)
+        }
+        "get" | "move" => {
+            let what = Selection {
+                study: args
+                    .own("--study")
+                    .with_context(|| format!("{name} needs --study UID"))?,
+                series: args.own("--series"),
+                image: args.own("--image"),
+            };
+            ensure!(
+                what.image.is_none() || what.series.is_some(),
+                "--image needs --series"
+            );
+            let listen = args.given("--listen")?;
+            ensure!(
+                name == "get" || listen.is_some(),
+                "move needs --listen PORT, for the archive to connect to"
+            );
+            Command::Retrieve(Retrieval {
+                station: args.station().into(),
+                archive: peer,
+                what,
+                listen,
+                dir: args.option("--dir").unwrap_or("received").into(),
+            })
+        }
         _ => Command::Worklist(peer, args),
     })
 }
@@ -272,6 +391,11 @@ fn main() -> ExitCode {
         }
         Command::Worklist(peer, args) => worklist(&peer, &args),
         Command::Store(peer, args) => store(&peer, &args),
+        Command::Print(peer, args) => {
+            print::print(args.station(), &peer, &args.values).map(printed)
+        }
+        Command::Query(peer, args, keys) => query(args.station(), &peer, &keys),
+        Command::Retrieve(retrieval) => retrieve(&retrieval),
         Command::Exam(plan) => exam(&plan),
     };
     match result {
@@ -283,6 +407,97 @@ fn main() -> ExitCode {
     }
 }
 
+fn value(object: Option<&Dataset>, tag: Tag) -> String {
+    let text = object
+        .and_then(|o| o.get(tag))
+        .and_then(|e| e.to_str().ok());
+    let text = text.map(|t| t.trim_end_matches(['\0', ' ']).to_owned());
+    text.unwrap_or_default().replace(char::is_control, "?")
+}
+
+/// One line per study, series or object, tab-separated. Not whose it is.
+fn query(station: &str, archive: &Peer, keys: &Keys) -> Result<()> {
+    let columns: &[(&str, Tag)] = match (&keys.study, &keys.series) {
+        (None, _) => &[
+            ("date", tags::STUDY_DATE),
+            ("modality", tags::MODALITIES_IN_STUDY),
+            ("accession", tags::ACCESSION_NUMBER),
+            ("objects", tags::NUMBER_OF_STUDY_RELATED_INSTANCES),
+            ("study", tags::STUDY_INSTANCE_UID),
+        ],
+        (_, None) => &[
+            ("number", tags::SERIES_NUMBER),
+            ("modality", tags::MODALITY),
+            ("objects", tags::NUMBER_OF_SERIES_RELATED_INSTANCES),
+            ("series", tags::SERIES_INSTANCE_UID),
+        ],
+        _ => &[
+            ("number", tags::INSTANCE_NUMBER),
+            ("class", tags::SOP_CLASS_UID),
+            ("object", tags::SOP_INSTANCE_UID),
+        ],
+    };
+    let heads: Vec<&str> = columns.iter().map(|(head, _)| *head).collect();
+    println!("{}", heads.join("\t"));
+    for answer in archive::find(station, archive, keys)? {
+        let values = columns.iter().map(|(_, tag)| value(Some(&answer), *tag));
+        println!("{}", values.collect::<Vec<_>>().join("\t"));
+    }
+    Ok(())
+}
+
+fn retrieve(plan: &Retrieval) -> Result<()> {
+    let Retrieval {
+        station,
+        archive,
+        what,
+        dir,
+        ..
+    } = plan;
+    let retrieved = if let Some(port) = plan.listen {
+        let (events, received) = channel();
+        let stations = vec![station.clone()];
+        let _listener = Listener::start(("0.0.0.0", port), stations, dir.clone(), events)?;
+        let moved = archive::move_to(station, archive, what, station);
+        let mut arrived = HashSet::new();
+        for event in received.try_iter() {
+            match event {
+                Event::Stored { sop_instance, .. } => drop(arrived.insert(sop_instance)),
+                Event::Failed { error, .. } => eprintln!("listener: {error}"),
+                _ => {}
+            }
+        }
+        let moved = moved?;
+        // the archive may know another computer under this AE title
+        let lost = moved.done.saturating_sub(arrived.len());
+        ensure!(
+            lost == 0,
+            "the archive says that it sent {} objects, but {lost} did not arrive here: check the \
+             address and port it has for {station}",
+            moved.done
+        );
+        moved
+    } else {
+        archive::get(station, archive, what, dir)?
+    };
+    let Retrieved {
+        done,
+        failed,
+        reason,
+    } = retrieved;
+    println!("received: {done} of {}", done + failed);
+    if done > 0 {
+        println!("in: {}", dir.display());
+    }
+    let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
+    ensure!(failed == 0, "{failed} objects were not received{reason}");
+    Ok(())
+}
+
+fn printed(result: print::Printed) {
+    println!("printed: {} images, films: {}", result.images, result.films);
+}
+
 /// One line per exam, tab-separated.
 fn worklist(peer: &Peer, args: &Args) -> Result<()> {
     println!("date\ttime\tmodality\taccession\tstep\tstudy");
@@ -291,13 +506,6 @@ fn worklist(peer: &Peer, args: &Args) -> Result<()> {
         let step = steps
             .and_then(|e| e.items())
             .and_then(|items| items.first());
-        let value = |object: Option<&Dataset>, tag: Tag| {
-            let text = object
-                .and_then(|o| o.get(tag))
-                .and_then(|e| e.to_str().ok());
-            let text = text.map(|t| t.trim_end_matches(['\0', ' ']).to_owned());
-            text.unwrap_or_default().replace(char::is_control, "?")
-        };
         let columns = [
             value(step, tags::SCHEDULED_PROCEDURE_STEP_START_DATE),
             value(step, tags::SCHEDULED_PROCEDURE_STEP_START_TIME),
@@ -413,18 +621,57 @@ fn exam(plan: &ExamPlan) -> Result<()> {
         }
     );
 
-    ensure!(stored, "not every image was stored");
-    let Some(archive) = &plan.commit else {
-        return Ok(());
+    // each on its own: what one system says must not keep the others from their part
+    let mut failed = Vec::new();
+    let mut check = |what: &'static str, result: Result<()>| {
+        if let Err(error) = result {
+            eprintln!("{what} failed: {error:#}");
+            failed.push(what);
+        }
     };
-    exam.request_commitment(archive, &events)?;
-    let deadline = Instant::now() + plan.timeout;
+    if let Some(folder) = &plan.export {
+        let result = exam.export(folder);
+        check(
+            "export",
+            result.map(|()| println!("exported: {}", folder.display())),
+        );
+    }
+    if let Some(printer) = &plan.print {
+        check("printing", exam.print(printer).map(printed));
+    }
+    if !stored {
+        check("storage", Err(anyhow!("not every image was stored")));
+    } else {
+        if let (Some(ris), Some(archive)) = (&plan.notify, &plan.store) {
+            let result = exam.announce(ris, archive);
+            check(
+                "availability",
+                result.map(|()| println!("told of: {count}")),
+            );
+        }
+        if let Some(archive) = &plan.commit {
+            let asked = exam.request_commitment(archive, &events);
+            let result = asked.and_then(|()| committed(&mut exam, &results, plan.timeout));
+            check("commitment", result);
+        }
+    }
+    ensure!(
+        failed.is_empty(),
+        "the exam has ended, but not everything was done: {}",
+        failed.join(", ")
+    );
+    Ok(())
+}
+
+/// Waits for the archive to say of which images it has taken charge.
+fn committed(exam: &mut Exam, results: &Receiver<Event>, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         // other events must not extend the wait
         let event = (!left.is_zero()).then(|| results.recv_timeout(left).ok());
         let event = event.flatten().with_context(|| {
-            let seconds = plan.timeout.as_secs();
+            let seconds = timeout.as_secs();
             format!("no storage commitment result within {seconds} s")
         })?;
         if exam.record(&event)? {
@@ -440,7 +687,7 @@ fn exam(plan: &ExamPlan) -> Result<()> {
             );
         }
     }
-    let committed = exam.count(ImageState::Committed);
+    let (committed, count) = (exam.count(ImageState::Committed), exam.images.len());
     println!("committed: {committed} of {count}");
     ensure!(committed == count, "the archive did not commit every image");
     Ok(())
@@ -492,9 +739,23 @@ mod tests {
             "exam --worklist A@h:1 --images 1 --template .",
             "exam --worklist A@h:1 --template /not/there",
             "worklist A@h:1 --no-reports",
+            "print A@h:1",
+            "query A@h:1",
+            "query A@h:1 --station CT1",
+            "query A@h:1 --series 1.2",
+            "get A@h:1",
+            "get A@h:1 --study 1.2 --image 1.2.3",
+            "get A@h:1 --study 1.2 --listen 11113",
+            "move A@h:1 --study 1.2",
+            "exam --worklist A@h:1 --notify A@h:1",
+            "exam --worklist A@h:1 --discontinue --images 0 --print A@h:1",
+            "exam --worklist A@h:1 --export .",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        // as from a variable that is not set: this must not mean any patient
+        let unset = ["query", "A@h:1", "--patient-id", ""].map(str::to_owned);
+        assert!(command(unset.into_iter()).is_err());
     }
 
     #[test]
@@ -521,5 +782,21 @@ mod tests {
             panic!()
         };
         assert!(!plan.reports && plan.template == Some(".".into()));
+    }
+    #[test]
+    fn a_retrieval_goes_where_it_is_told() {
+        let Ok(Command::Retrieve(plan)) = parse("get P@h:1 --study 1.2 --series 1.2.3") else {
+            panic!()
+        };
+        assert_eq!((plan.what.study.as_str(), plan.listen), ("1.2", None));
+        assert_eq!(plan.what.series.as_deref(), Some("1.2.3"));
+        assert_eq!(plan.dir, PathBuf::from("received"));
+        let Ok(Command::Retrieve(plan)) =
+            parse("move P@h:1 --study 1.2 --listen 11113 --dir x --station CT1")
+        else {
+            panic!()
+        };
+        assert_eq!((plan.listen, &*plan.station), (Some(11113), "CT1"));
+        assert_eq!(plan.dir, PathBuf::from("x"));
     }
 }

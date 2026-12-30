@@ -53,8 +53,14 @@ pub struct Remote {
     pub port: u16,
     /// As a RIS: tell it when exams start and end.
     pub mpps: bool,
+    /// As a RIS: tell it which objects the archive has.
+    #[serde(default)]
+    pub availability: bool,
     /// As a PACS: ask it to take charge of the objects.
     pub commitment: bool,
+    /// It prints images.
+    #[serde(default)]
+    pub printer: bool,
     /// Anything else needs a confirmation before an exam is sent to it.
     pub test_system: bool,
 }
@@ -67,7 +73,9 @@ impl Remote {
             host: "127.0.0.1".into(),
             port: 11112,
             mpps: true,
+            availability: false,
             commitment: true,
+            printer: false,
             test_system: true,
         }
     }

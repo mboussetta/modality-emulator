@@ -1,5 +1,8 @@
 /target
-# where the command-line program keeps exams by default
+# where the command-line program keeps exams and copied studies by default
 /exams
-# Patient files must never be committed. This only catches the usual extension.
+/received
+# Patient files must never be committed. This only catches the usual extension and our own exports.
+DICOMDIR
+IM[0-9][0-9][0-9][0-9][0-9][0-9]
 *.[dD][cC][mM]

@@ -1,5 +1,6 @@
-//! The data sets of Modality Performed Procedure Step (DICOM PS3.4, annex F), and the helpers that
-//! fill objects from a worklist item.
+//! The data sets that tell a RIS about an exam: Modality Performed Procedure Step (DICOM PS3.4,
+//! annex F) and Instance Availability Notification (annex R). Also the helpers that fill objects
+//! from a worklist item.
 
 use dicom_core::header::HasLength;
 use dicom_core::value::DataSetSequence;
@@ -9,7 +10,7 @@ use dicom_dictionary_std::{tags, uids};
 use crate::dimse::Dataset;
 use crate::modality::{code, is_image};
 use crate::scu::reference;
-use crate::workflow::{Exam, Image};
+use crate::workflow::{Exam, Image, ImageState};
 
 pub(crate) fn text(tag: Tag, vr: VR, value: &str) -> DataElement<Dataset> {
     DataElement::new(tag, vr, PrimitiveValue::from(value))
@@ -176,6 +177,40 @@ pub(crate) fn ended(exam: &Exam, completed: bool, date: &str, time: &str) -> Dat
         ));
     }
     data
+}
+
+/// N-CREATE: the archive with this AE title has the objects that are stored.
+pub(crate) fn availability(exam: &Exam, archive: &str) -> Dataset {
+    let mut steps = Vec::new();
+    if exam.told {
+        let mut step = step_reference(exam);
+        step.put(DataElement::empty(
+            tags::PERFORMED_WORKITEM_CODE_SEQUENCE,
+            VR::SQ,
+        ));
+        steps.push(step);
+    }
+    let available = |image: &&Image| {
+        let mut object = reference(&image.sop_class, &image.sop_instance);
+        object.put(text(tags::INSTANCE_AVAILABILITY, VR::CS, "ONLINE"));
+        object.put(text(tags::RETRIEVE_AE_TITLE, VR::AE, archive));
+        object
+    };
+    let stored = |i: &&&Image| matches!(i.state, ImageState::Stored | ImageState::Committed);
+    let series = exam.series().into_iter().filter_map(|(uid, objects)| {
+        let objects: Vec<Dataset> = objects.iter().filter(stored).map(available).collect();
+        (!objects.is_empty()).then(|| {
+            Dataset::from_element_iter([
+                text(tags::SERIES_INSTANCE_UID, VR::UI, uid),
+                sequence(tags::REFERENCED_SOP_SEQUENCE, objects),
+            ])
+        })
+    });
+    Dataset::from_element_iter([
+        sequence(tags::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE, steps),
+        text(tags::STUDY_INSTANCE_UID, VR::UI, &exam.study_uid),
+        sequence(tags::REFERENCED_SERIES_SEQUENCE, series.collect()),
+    ])
 }
 
 /// Says so in everything that has room for it.

@@ -1,0 +1,150 @@
+//! The command-line program itself, against a fake hospital.
+mod common;
+use common::*;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use dicom_core::{DataElement, PrimitiveValue, VR};
+use dicom_dictionary_std::tags;
+use modality_emulator::dimse::{Operation, response};
+use modality_emulator::scu;
+
+fn run(dir: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_modality-emulator-cli"))
+        .args(arguments)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+/// What it wrote, once it is known to have worked and to say nothing about the patient.
+fn done(output: &Output) -> String {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}{errors}");
+    for secret in ["SECRET", "SIM-000", "19800101"] {
+        assert!(!text.contains(secret) && !errors.contains(secret), "{text}");
+    }
+    text
+}
+
+#[test]
+fn an_exam_uses_every_service_it_is_told_to() {
+    let (port, seen) = hospital(Hospital::default());
+    let dir = dir("cli-exam");
+    let peer = format!("PACS@127.0.0.1:{port}");
+    #[rustfmt::skip]
+    let arguments = [
+        "exam", "--station", "CT1", "--images", "2", "--worklist", &peer, "--mpps", &peer,
+        "--store", &peer, "--notify", &peer, "--print", &peer, "--export", "disc",
+    ];
+    let text = done(&run(&dir, &arguments));
+    for line in [
+        "stored: 3 of 3",
+        "told of: 3",
+        "printed: 2 images, films: 1",
+        "exported: disc",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(dir.join("disc/DICOMDIR").is_file());
+    let seen = operations(&seen);
+    assert_eq!(seen.last(), Some(&(Operation::NCreate as u16)), "{seen:?}");
+    // the folder is there now, so the RIS does not hear of a second exam
+    assert_eq!(run(&dir, &arguments).status.code(), Some(2));
+}
+
+#[test]
+fn studies_are_listed_and_copied() {
+    let (port, _seen) = hospital(Hospital::default());
+    let dir = dir("cli-get");
+    let peer = format!("PACS@127.0.0.1:{port}");
+    let text = done(&run(&dir, &["query", &peer, "--patient-id", "SIM-0001"]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[1], "20190102\tCT\\SR\tOLD1\t1\t2.25.901");
+    let text = done(&run(&dir, &["get", &peer, "--study", "2.25.901"]));
+    assert!(text.contains("received: 1 of 1"), "{text}");
+    assert!(dir.join("received/2.25.5.dcm").is_file());
+}
+
+/// What the RIS or a printer says is no reason for the archive not to take charge.
+#[test]
+fn a_step_that_fails_does_not_keep_the_others_from_their_part() {
+    let (ris, _seen) = hospital(Hospital {
+        status: |field| {
+            if field == Operation::NCreate as u16 {
+                0x0110
+            } else {
+                0
+            }
+        },
+        ..Hospital::default()
+    });
+    let (pacs, _seen) = hospital(Hospital::default());
+    let dir = dir("cli-failures");
+    let ris = format!("RIS@127.0.0.1:{ris}");
+    let pacs = format!("PACS@127.0.0.1:{pacs}");
+    #[rustfmt::skip]
+    let arguments = [
+        "exam", "--station", "CT1", "--images", "1", "--worklist", &ris, "--store", &pacs,
+        "--print", "NOBODY@127.0.0.1:1", "--notify", &ris, "--commit", &pacs, "--timeout", "10",
+    ];
+    let output = run(&dir, &arguments);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{text}{errors}");
+    assert!(text.contains("committed: 2 of 2"), "{text}{errors}");
+    for said in ["0110H", "printing"] {
+        assert!(errors.contains(said), "{said}: {errors}");
+    }
+}
+
+/// The archive's own count is not proof: it may have another computer under this AE title.
+#[test]
+fn a_move_counts_what_has_arrived() {
+    let dir = dir("cli-move");
+    let free = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let listen = free.local_addr().unwrap().port();
+    drop(free);
+    let from = dir.join("from");
+    std::fs::create_dir(&from).unwrap();
+    let object = ct(&from, "2.25.5");
+    let port = fake_peer(move |command, data| {
+        let study = text(&data.unwrap(), tags::STUDY_INSTANCE_UID);
+        if study == "2.25.901" {
+            let here = peer("CT1", listen);
+            scu::store("PACS", &here, std::slice::from_ref(&object)).unwrap();
+        }
+        let mut answer = response(command, 0).unwrap();
+        let count = PrimitiveValue::from(1_u16);
+        let tag = tags::NUMBER_OF_COMPLETED_SUBOPERATIONS;
+        answer.put(DataElement::new(tag, VR::US, count));
+        vec![(answer, None)]
+    });
+    let (archive, listen) = (format!("PACS@127.0.0.1:{port}"), listen.to_string());
+    #[rustfmt::skip]
+    let arguments = |study| [
+        "move", archive.as_str(), "--study", study, "--listen", &listen, "--station", "CT1",
+    ];
+    let text = done(&run(&dir, &arguments("2.25.901")));
+    assert!(text.contains("received: 1 of 1"), "{text}");
+    assert!(dir.join("received/2.25.5.dcm").is_file());
+    let output = run(&dir, &arguments("2.25.902"));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("did not arrive here"), "{errors}");
+}
+
+#[test]
+fn files_are_stored_and_printed() {
+    let (port, _seen) = hospital(Hospital::default());
+    let dir = dir("cli-files");
+    let file = ct(&dir, "2.25.5").display().to_string();
+    let peer = format!("PACS@127.0.0.1:{port}");
+    let text = done(&run(&dir, &["store", &peer, &file]));
+    assert!(text.contains("stored, 0000H"), "{text}");
+    let text = done(&run(&dir, &["print", &peer, &file]));
+    assert_eq!(text, "printed: 1 images, films: 1\n");
+}

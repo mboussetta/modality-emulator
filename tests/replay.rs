@@ -257,6 +257,29 @@ fn compressed_pixels_are_sent_as_they_are() {
     let pixels = object.get(tags::PIXEL_DATA).unwrap();
     assert_eq!(pixels.fragments().unwrap(), [fragment]);
     assert_eq!(text(&object, tags::IMAGE_COMMENTS), "SIMULATED");
+    // its pixels do not say so, and a film has no tags
+    assert_eq!((exam.unmarked(), exam.printable().count()), (1, 0));
+    assert!(exam.print(&peer("NOBODY", 1)).is_err());
+}
+
+#[test]
+fn a_plan_among_the_images_is_not_printed() {
+    let (input, mut exam) = started("replay-plan");
+    let image = template("1.2.3", "1.2.3.4", "1.2.3.4.1");
+    write(image, &input.join("a"), EXPLICIT);
+    let mut plan = template("1.2.3", "1.2.3.5", "1.2.3.5.1");
+    put(
+        &mut plan,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        uids::RT_STRUCTURE_SET_STORAGE,
+    );
+    for tag in [tags::PIXEL_DATA, tags::ROWS, tags::COLUMNS] {
+        plan.remove_element(tag);
+    }
+    write(plan, &input.join("b"), EXPLICIT);
+    exam.replay(&input).unwrap();
+    assert_eq!((exam.images.len(), exam.printable().count()), (2, 1));
 }
 
 /// One that cannot be cleaned stops all of them, before anything of it is sent.

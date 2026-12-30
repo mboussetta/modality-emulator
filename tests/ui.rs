@@ -594,3 +594,95 @@ fn the_end_of_a_long_worklist_can_be_reached() {
     let (_, exams) = screen.texts.iter().find(|(t, _)| t == "Exams").unwrap();
     assert!(last.max.y <= exams.min.y, "it is not hidden");
 }
+
+#[test]
+fn earlier_studies_of_the_patient_are_two_clicks_away() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut screen = Screen::set_up("ui-priors", &config(port));
+    screen.click("Priors");
+    screen.settle();
+    assert!(screen.shows("Archive") && screen.shows("OLD2") && !screen.shows("OLD3"));
+    screen.click("Get");
+    screen.settle();
+    assert!(screen.shows("1 object received"));
+    assert_eq!(screen.clicks, 2);
+    screen.press(Key::Escape); // out of the field
+    screen.press(Key::Escape);
+    assert!(screen.shows("Run exam"));
+}
+
+#[test]
+fn the_archive_is_searched_with_one_click_and_the_enter_key() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut screen = Screen::set_up("ui-search", &config(port));
+    screen.click("Archive");
+    screen.settle();
+    assert!(screen.shows("Nothing found: no study of today."));
+    screen.type_in("OLD3"); // the field has the focus
+    screen.press(Key::Enter);
+    screen.settle();
+    assert_eq!(screen.clicks, 1);
+    assert!(screen.shows("OLD3") && screen.shows("SECRET NAME") && !screen.shows("OLD2"));
+    // and the next one, in place of that
+    screen.write("NOBODY");
+    screen.press(Key::Enter);
+    screen.settle();
+    assert!(screen.shows("Nothing found."));
+}
+
+#[test]
+fn a_study_of_a_real_archive_is_copied_only_after_a_yes() {
+    let (port, seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.peers[1].test_system = false;
+    let mut screen = Screen::set_up("ui-retrieve-question", &config);
+    screen.click("Priors");
+    screen.settle();
+    operations(&seen);
+    screen.click("Get");
+    assert!(screen.shows("Copy this study from PACS?"));
+    screen.press(Key::Enter); // the button with the focus is Cancel
+    screen.settle();
+    assert!(operations(&seen).is_empty());
+    screen.click("Get");
+    screen.click("Copy");
+    screen.settle();
+    assert!(screen.shows("1 object received"));
+}
+
+#[test]
+fn an_exam_is_printed_and_exported_with_one_click_each() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.peers[1].printer = true;
+    let mut screen = Screen::set_up("ui-print", &config);
+    screen.click("Run exam");
+    screen.wait("not committed", |w| w.app.exams[0].committed == 21);
+    screen.settle();
+    screen.clicks = 0;
+    screen.click("Print");
+    screen.settle();
+    assert!(screen.shows("20 images printed on PACS, 1 film"));
+    screen.click("Export");
+    screen.settle();
+    assert!(screen.shows("exports"));
+    assert_eq!(screen.clicks, 2);
+}
+
+/// Enter goes on with the exam. It must not use up film.
+#[test]
+fn enter_neither_prints_nor_exports() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.peers[1].printer = true;
+    let mut screen = Screen::set_up("ui-enter", &config);
+    screen.click("Step by step");
+    screen.click("Start exam");
+    screen.settle();
+    for _ in 0..8 {
+        screen.press(Key::Enter);
+        screen.settle();
+    }
+    let exam = &screen.window.app.exams[0];
+    assert!(exam.step == StepState::Completed && exam.note.is_none());
+}

@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::{fs, thread};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use dicom_core::Tag;
 use dicom_dictionary_std::tags;
 
@@ -18,6 +18,9 @@ use crate::mpps::scheduled_step;
 use crate::scp::{Event, Listener};
 use crate::scu::{self, Query};
 use crate::workflow::{Exam, ImageState, StepState, check_templates, unscheduled};
+
+mod search;
+pub use search::{Search, Study, Way};
 
 const LOG_LINES: usize = 1000;
 /// How many stations ask the same RIS for their worklists at a time.
@@ -31,10 +34,25 @@ pub enum Action {
     Store,
     Complete,
     Discontinue,
+    /// Tell the RIS which objects the archive has.
+    Notify,
     /// Ask the archive to take charge of the objects.
     Commit,
     /// Everything that is left to do.
     Finish,
+    /// On the printer with this index, of those that there are.
+    Print(usize),
+    /// Files and a DICOMDIR, as on the CD that a patient gets.
+    Export,
+}
+
+/// What the user has to agree to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Send,
+    Print,
+    /// Copying from an archive to this computer.
+    Retrieve,
 }
 
 /// Study, step, accession number and patient. The worklist items themselves do not compare: a
@@ -98,6 +116,8 @@ pub struct Entry {
     pub doing: Option<&'static str>,
     /// Why the last action failed.
     pub error: Option<String>,
+    /// What came of printing or exporting.
+    pub note: Option<String>,
     /// The archive has been asked to take charge and has not answered yet.
     pub waiting: bool,
     step_by_step: bool,
@@ -105,8 +125,17 @@ pub struct Entry {
     pub commitment: bool,
     /// The station has an archive.
     pub archive: bool,
-    /// Systems other than test systems that the user has agreed to, as they were at that time.
-    agreed: Vec<Remote>,
+    /// The RIS wants to know what the archive has.
+    availability: bool,
+    /// How many objects it was told of.
+    announced: usize,
+    /// The names of the printers.
+    pub printers: Vec<String>,
+    /// There is something to print.
+    printable: bool,
+    /// Systems other than test systems that the user has agreed to, as they were at that time, and
+    /// what for.
+    agreed: Vec<(Purpose, Remote)>,
     /// Absent while a thread works on it.
     exam: Option<Exam>,
 }
@@ -127,10 +156,15 @@ impl Entry {
             committed: 0,
             doing: None,
             error: None,
+            note: None,
             waiting: false,
             step_by_step,
             commitment: false,
             archive: false,
+            availability: false,
+            announced: 0,
+            printers: Vec::new(),
+            printable: false,
             agreed: Vec::new(),
             exam: None,
         };
@@ -144,7 +178,27 @@ impl Entry {
         self.total = exam.images.len();
         self.committed = exam.count(ImageState::Committed);
         self.stored = exam.safe();
+        self.announced = exam.announced;
+        self.printable = exam.printable().next().is_some();
         self.exam = Some(exam);
+    }
+
+    fn has_to_notify(&self) -> bool {
+        self.availability && self.announced < self.stored
+    }
+
+    /// What can be done with the objects of the exam besides, without changing it.
+    pub fn extras(&self) -> Vec<Action> {
+        if self.exam.is_none() || self.total == 0 {
+            return Vec::new();
+        }
+        let printers = if self.printable {
+            self.printers.len()
+        } else {
+            0
+        };
+        let print = (0..printers).map(Action::Print);
+        print.chain([Action::Export]).collect()
     }
 
     /// What the user can do now, the most likely first.
@@ -156,6 +210,7 @@ impl Entry {
         let running = self.step == StepState::InProgress;
         let ending = exam.unfinished_end();
         let to_store = self.archive && self.stored < self.total;
+        let to_notify = self.has_to_notify();
         let to_commit = self.commitment && self.committed < self.stored;
         let mut offer = |action, possible: bool| {
             if possible {
@@ -171,17 +226,18 @@ impl Entry {
                 Action::Complete,
                 running && self.total > 0 && ending != Some(StepState::Discontinued),
             );
+            offer(Action::Notify, to_notify);
             offer(Action::Commit, to_commit);
             offer(Action::Acquire, next && self.total > 0);
         } else {
             let ended = !running && self.step != StepState::Scheduled;
             offer(
                 Action::Finish,
-                !ended || to_store || to_commit && !self.waiting,
+                !ended || to_store || to_notify || to_commit && !self.waiting,
             );
             offer(
                 Action::Commit,
-                ended && !to_store && to_commit && self.waiting,
+                ended && !to_store && !to_notify && to_commit && self.waiting,
             );
         }
         offer(
@@ -211,7 +267,17 @@ enum Update {
         id: u64,
         exam: Box<Exam>,
         error: Option<String>,
+        note: Option<String>,
         waiting: bool,
+    },
+    Found {
+        round: u64,
+        found: Vec<Study>,
+        error: Option<String>,
+    },
+    Retrieved {
+        study: String,
+        result: Result<String, String>,
     },
     Echo(Remote, Result<(), String>),
     Listener(Event),
@@ -245,8 +311,43 @@ impl Reporter {
 struct Route {
     ris: Option<Remote>,
     archive: Option<Remote>,
+    printers: Vec<Remote>,
     reports: bool,
     templates: Option<PathBuf>,
+    exports: PathBuf,
+}
+
+impl Route {
+    /// The RIS, if it wants to hear when exams start and end.
+    fn steps(&self) -> Option<&Remote> {
+        self.ris.as_ref().filter(|ris| ris.mpps)
+    }
+
+    /// The RIS, if it wants to hear what the archive has.
+    fn availability(&self) -> Option<&Remote> {
+        let ris = self.ris.as_ref().filter(|ris| ris.availability);
+        ris.filter(|_| self.archive.is_some())
+    }
+
+    /// Who hears of an exam by this action.
+    fn peers(&self, action: Action, ended: bool) -> Vec<Remote> {
+        let archive = self.archive.as_ref();
+        let peers = match action {
+            Action::Start | Action::Complete | Action::Discontinue => vec![self.steps()],
+            Action::Notify => vec![self.availability()],
+            Action::Store | Action::Commit => vec![archive],
+            Action::Finish => vec![
+                self.steps().filter(|_| !ended),
+                self.availability(),
+                archive,
+            ],
+            Action::Print(index) => vec![self.printers.get(index)],
+            Action::Acquire | Action::Export => vec![],
+        };
+        let mut peers: Vec<Remote> = peers.into_iter().flatten().cloned().collect();
+        peers.dedup();
+        peers
+    }
 }
 
 /// What waits for the user to agree to a system that is not a test system.
@@ -257,12 +358,20 @@ enum Pending {
         step_by_step: bool,
     },
     Perform(u64, Action),
+    Retrieve {
+        station: String,
+        study: String,
+        /// The patient and the study, for people.
+        about: String,
+        way: Way,
+    },
 }
 
 struct Question {
     peers: Vec<Remote>,
     /// Whose exam it is, and which one.
     about: String,
+    purpose: Purpose,
     pending: Pending,
 }
 
@@ -273,6 +382,8 @@ pub struct App {
     pub worklist: Vec<Order>,
     /// The latest first.
     pub exams: Vec<Entry>,
+    /// What was found in an archive, once somebody has looked.
+    pub search: Option<Search>,
     pub log: VecDeque<Line>,
     /// Why there is no worklist, by station.
     pub unanswered: BTreeMap<String, String>,
@@ -292,7 +403,11 @@ pub struct App {
     results: Vec<Event>,
     /// Grows with every worklist query, to tell late answers.
     round: u64,
-    /// The same, for the threads.
+    /// Grows with every search in an archive, for the same reason.
+    search_round: u64,
+    /// The UIDs of the studies that are being copied to this computer.
+    copying: Vec<String>,
+    /// As `round`, for the threads.
     latest_round: Arc<AtomicU64>,
     /// How many worklist answers of this round are missing.
     asking: usize,
@@ -325,6 +440,7 @@ impl App {
             config: config.unwrap_or_default(),
             worklist: Vec::new(),
             exams: Vec::new(),
+            search: None,
             log: VecDeque::new(),
             unanswered: BTreeMap::new(),
             echoes: BTreeMap::new(),
@@ -338,6 +454,8 @@ impl App {
             question: None,
             results: Vec::new(),
             round: 0,
+            search_round: 0,
+            copying: Vec::new(),
             latest_round: Arc::default(),
             asking: 0,
             jobs: 0,
@@ -368,6 +486,11 @@ impl App {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Where objects of others are kept.
+    pub fn received(&self) -> PathBuf {
+        self.dir.join("received")
     }
 
     pub fn is_busy(&self) -> bool {
@@ -414,7 +537,8 @@ impl App {
             self.listen();
         }
         self.route_exams();
-        // it may be of stations or a RIS that are gone
+        // they may be of stations or systems that are gone
+        self.search = None;
         self.worklist.clear();
         self.unanswered.clear();
         self.refresh();
@@ -428,7 +552,7 @@ impl App {
         let started = Listener::start(
             ("0.0.0.0", port),
             stations.collect(),
-            self.dir.join("received"),
+            self.received(),
             self.events.clone(),
         );
         self.failures.remove("listener");
@@ -529,6 +653,7 @@ impl App {
                     id,
                     exam,
                     error,
+                    note,
                     waiting,
                 } => {
                     self.jobs -= 1;
@@ -536,9 +661,22 @@ impl App {
                         entry.take_back(*exam);
                         entry.doing = None;
                         entry.error = error;
+                        entry.note = note;
                         entry.waiting = waiting;
                     }
                     self.retry_results();
+                }
+                Update::Found {
+                    round,
+                    found,
+                    error,
+                } => {
+                    self.jobs -= 1;
+                    self.take_found(round, found, error);
+                }
+                Update::Retrieved { study, result } => {
+                    self.jobs -= 1;
+                    self.take_retrieved(&study, result);
                 }
                 Update::Echo(remote, result) => {
                     self.jobs -= 1;
@@ -638,7 +776,11 @@ impl App {
                         entry.committed < entry.stored,
                     ),
                 };
-                entry.error = failed.then(|| text.clone());
+                if failed {
+                    entry.error = Some(text.clone());
+                } else if !entry.has_to_notify() {
+                    entry.error = None; // otherwise it says why the RIS does not know yet
+                }
                 let text = format!(
                     "{}: {text}",
                     entry.exam.as_ref().map(name_of).unwrap_or_default()
@@ -660,20 +802,33 @@ impl App {
         let mut stations = self.config.stations.iter();
         let station = stations.find(|s| s.ae_title == station)?;
         Some(Route {
-            ris: self.config.peer(&station.ris).filter(|p| p.mpps).cloned(),
+            ris: self.config.peer(&station.ris).cloned(),
             archive: self.config.peer(&station.pacs).cloned(),
+            printers: self.printers().cloned().collect(),
+            exports: self.dir.join("exports"),
             reports: station.reports,
             templates: Some(PathBuf::from(&station.templates))
                 .filter(|path| !path.as_os_str().is_empty()),
         })
     }
 
-    /// Tells the exams what their archive can do.
+    fn printers(&self) -> impl Iterator<Item = &Remote> {
+        self.config.peers.iter().filter(|p| p.printer)
+    }
+
+    /// Tells the exams what the systems can do with them.
     fn route_exams(&mut self) {
+        let printers: Vec<String> = self.printers().map(|p| p.name.clone()).collect();
         for i in 0..self.exams.len() {
-            let archive = self.route(&self.exams[i].station).and_then(|r| r.archive);
-            self.exams[i].archive = archive.is_some();
-            self.exams[i].commitment = archive.is_some_and(|a| a.commitment);
+            let route = self.route(&self.exams[i].station);
+            let archive = route.as_ref().and_then(|r| r.archive.as_ref());
+            let commitment = archive.is_some_and(|a| a.commitment);
+            let availability = route.as_ref().is_some_and(|r| r.availability().is_some());
+            let entry = &mut self.exams[i];
+            entry.archive = archive.is_some();
+            entry.commitment = commitment;
+            entry.availability = availability;
+            entry.printers.clone_from(&printers);
         }
     }
 
@@ -703,88 +858,108 @@ impl App {
         self.request(Pending::Perform(id, action));
     }
 
-    /// Goes ahead, or asks first if this sends to anything but test systems.
+    /// Goes ahead, or asks first if this is about anything but test systems.
     fn request(&mut self, pending: Pending) {
-        let nobody = Vec::new();
-        let (station, action, ended, agreed) = match &pending {
+        let entry_of = |id: &u64| self.exams.iter().find(|e| e.id == *id);
+        let route = |station: &str| self.route(station);
+        let (mut peers, purpose) = match &pending {
             Pending::New {
                 station,
                 step_by_step,
                 ..
             } => {
-                let action = if *step_by_step {
-                    Action::Start
-                } else {
-                    Action::Finish
-                };
-                (station, action, false, &nobody)
+                let action = first_action(*step_by_step);
+                let peers = route(station).map(|r| r.peers(action, false));
+                (peers.unwrap_or_default(), Purpose::Send)
             }
             Pending::Perform(id, action) => {
-                let Some(entry) = self.exams.iter().find(|e| e.id == *id) else {
+                let Some(entry) = entry_of(id) else {
                     return;
                 };
                 let running = matches!(entry.step, StepState::Scheduled | StepState::InProgress);
-                (&entry.station, *action, !running, &entry.agreed)
+                let peers = route(&entry.station).map(|r| r.peers(*action, !running));
+                let mut peers = peers.unwrap_or_default();
+                let purpose = match action {
+                    Action::Print(_) => Purpose::Print,
+                    _ => Purpose::Send,
+                };
+                let is_agreed = |peer: &Remote| {
+                    let mut agreed = entry.agreed.iter();
+                    agreed.any(|(what, whom)| (*what, whom) == (purpose, peer))
+                };
+                peers.retain(|peer| !is_agreed(peer));
+                (peers, purpose)
+            }
+            // asked for each study: it may be of another patient
+            Pending::Retrieve { station, .. } => {
+                let archive = route(station).and_then(|r| r.archive);
+                (Vec::from_iter(archive), Purpose::Retrieve)
             }
         };
-        let route = self.route(station);
-        let sends_files = route.as_ref().is_some_and(|r| r.templates.is_some());
-        let (ris, archive) = route.map_or((None, None), |r| (r.ris, r.archive));
-        let ris = ris.filter(|_| match action {
-            Action::Start | Action::Complete | Action::Discontinue => true,
-            Action::Finish => !ended,
-            Action::Acquire | Action::Store | Action::Commit => false,
-        });
-        let archive =
-            archive.filter(|_| matches!(action, Action::Store | Action::Commit | Action::Finish));
-        let mut peers: Vec<Remote> = ris.into_iter().chain(archive).collect();
-        peers.dedup();
-        peers.retain(|peer| !peer.test_system && !agreed.contains(peer));
+        peers.retain(|peer| !peer.test_system);
         if peers.is_empty() {
-            self.go_ahead(pending, peers);
-        } else {
-            let mut about = match &pending {
-                Pending::New { station, item, .. } => {
-                    let order = Order::new(station, item.clone());
-                    format!("{}, {}", order.patient, order.description)
-                }
-                Pending::Perform(id, _) => {
-                    let entry = self.exams.iter().find(|e| e.id == *id);
-                    let about = |e: &Entry| format!("{}, {}", e.patient, e.description);
-                    entry.map(about).unwrap_or_default()
-                }
-            };
-            if sends_files {
-                about += ". It has your files in place of simulated images, with all that is \
-                          written in their pixels";
-            }
-            self.question = Some(Question {
-                peers,
-                about,
-                pending,
-            });
+            self.go_ahead(pending, Vec::new());
+            return;
         }
+        let (station, mut about) = match &pending {
+            Pending::New { station, item, .. } => {
+                let order = Order::new(station, item.clone());
+                let about = format!("{}, {}", order.patient, order.description);
+                (station.as_str(), about)
+            }
+            Pending::Perform(id, _) => {
+                let about = |e: &Entry| format!("{}, {}", e.patient, e.description);
+                let entry = entry_of(id);
+                (
+                    entry.map_or("", |e| &e.station),
+                    entry.map(about).unwrap_or_default(),
+                )
+            }
+            Pending::Retrieve { station, about, .. } => (station.as_str(), about.clone()),
+        };
+        let sends_files = route(station).is_some_and(|r| r.templates.is_some());
+        // those are never printed, for they do not say that they are simulated
+        if sends_files && purpose == Purpose::Send {
+            about += ". It has your files in place of simulated images, with all that is \
+                      written in their pixels";
+        }
+        self.question = Some(Question {
+            peers,
+            about,
+            purpose,
+            pending,
+        });
     }
 
-    /// The names of the systems that the user has to agree to before anything is sent to them, and
-    /// the exam that this is about.
-    pub fn question(&self) -> Option<(Vec<&str>, &str)> {
+    /// The names of the systems that the user has to agree to, what this is about, and what for.
+    pub fn question(&self) -> Option<(Vec<&str>, &str, Purpose)> {
         let question = self.question.as_ref()?;
         let names = question.peers.iter().map(|p| p.name.as_str());
-        Some((names.collect(), &question.about))
+        Some((names.collect(), &question.about, question.purpose))
     }
 
     pub fn answer(&mut self, agreed: bool) {
         if let Some(question) = self.question.take()
             && agreed
         {
-            self.go_ahead(question.pending, question.peers);
+            let peers = question.peers.into_iter();
+            let agreed = peers.map(|peer| (question.purpose, peer)).collect();
+            self.go_ahead(question.pending, agreed);
         }
     }
 
-    fn go_ahead(&mut self, pending: Pending, agreed: Vec<Remote>) {
+    fn go_ahead(&mut self, pending: Pending, agreed: Vec<(Purpose, Remote)>) {
         let (id, action) = match pending {
             Pending::Perform(id, action) => (id, action),
+            Pending::Retrieve {
+                station,
+                study,
+                way,
+                ..
+            } => {
+                self.fetch(station, study, way);
+                return;
+            }
             Pending::New {
                 station,
                 item,
@@ -809,12 +984,7 @@ impl App {
                 self.exams
                     .insert(0, Entry::new(self.next_id, exam, step_by_step));
                 self.route_exams();
-                let action = if step_by_step {
-                    Action::Start
-                } else {
-                    Action::Finish
-                };
-                (self.next_id, action)
+                (self.next_id, first_action(step_by_step))
             }
         };
         let Some(index) = self.exams.iter().position(|e| e.id == id) else {
@@ -832,6 +1002,7 @@ impl App {
         };
         entry.doing = Some("Working");
         entry.error = None;
+        entry.note = None;
         let mut waiting = entry.waiting;
         let events = self.events.clone();
         self.spawn(move |reporter| {
@@ -842,7 +1013,10 @@ impl App {
                 reporter,
             };
             let result = steps.carry_out(&mut exam, action, &mut waiting);
-            let error = result.err().map(|error| format!("{error:#}"));
+            let (note, error) = match result {
+                Ok(note) => (note, None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
             if let Some(error) = &error {
                 reporter.log(format!("{}: {error}", name_of(&exam)), true);
             }
@@ -850,6 +1024,7 @@ impl App {
                 id,
                 exam: Box::new(exam),
                 error,
+                note,
                 waiting,
             });
         });
@@ -873,12 +1048,38 @@ impl App {
     }
 }
 
+fn first_action(step_by_step: bool) -> Action {
+    if step_by_step {
+        Action::Start
+    } else {
+        Action::Finish
+    }
+}
+
 fn address(remote: &Remote) -> String {
     format!("{}@{}:{}", remote.ae_title, remote.host, remote.port)
 }
 
 fn objects(count: usize) -> String {
-    format!("{count} object{}", if count == 1 { "" } else { "s" })
+    counted(count, "object")
+}
+
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+}
+
+/// A new folder for the objects of an exam, without the name of the patient.
+fn export_folder(exports: &Path, exam: &Exam) -> PathBuf {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let station = exam.station.replace(|c| !allowed(c), "_");
+    let name = format!("{station}-{}-{}", exam.date, exam.time);
+    let numbered = (2..).map(|n| format!("{name}-{n}"));
+    let mut folders = std::iter::once(name.clone())
+        .chain(numbered)
+        .map(|name| exports.join(name));
+    folders
+        .find(|folder| !folder.exists())
+        .expect("there is no last number")
 }
 
 /// How the log calls an exam. Not by its patient.
@@ -895,10 +1096,21 @@ struct Steps<'a> {
 }
 
 impl Steps<'_> {
-    fn carry_out(&self, exam: &mut Exam, action: Action, waiting: &mut bool) -> Result<()> {
-        if action != Action::Finish {
-            return self.step(exam, action, waiting);
+    /// Gives what is worth to be told with the exam, and not only in the log.
+    fn carry_out(
+        &self,
+        exam: &mut Exam,
+        action: Action,
+        waiting: &mut bool,
+    ) -> Result<Option<String>> {
+        match action {
+            Action::Finish => self.finish(exam, waiting).map(|()| None),
+            Action::Print(_) | Action::Export => self.step(exam, action, waiting).map(Some),
+            _ => self.step(exam, action, waiting).map(|_| None),
         }
+    }
+
+    fn finish(&self, exam: &mut Exam, waiting: &mut bool) -> Result<()> {
         let archive = self.route.archive.as_ref();
         if exam.step == StepState::Scheduled {
             self.step(exam, Action::Start, waiting)?;
@@ -908,7 +1120,7 @@ impl Steps<'_> {
         if running && !acquired && exam.unfinished_end().is_none() {
             self.step(exam, Action::Acquire, waiting)?;
         }
-        let mut stored = Ok(());
+        let mut stored = Ok(String::new());
         if archive.is_some() && exam.safe() < exam.images.len() {
             stored = self.step(exam, Action::Store, waiting);
         }
@@ -921,24 +1133,37 @@ impl Steps<'_> {
             self.step(exam, end, waiting)?;
         }
         stored?;
-        if archive.is_some_and(|a| a.commitment) && exam.count(ImageState::Stored) > 0 {
-            self.step(exam, Action::Commit, waiting)?;
+        let mut told = Ok(String::new());
+        if self.route.availability().is_some() && exam.announced < exam.safe() {
+            told = self.step(exam, Action::Notify, waiting);
         }
-        Ok(())
+        // the archive has nothing to do with what the RIS says to that
+        let mut asked = Ok(String::new());
+        if archive.is_some_and(|a| a.commitment) && exam.count(ImageState::Stored) > 0 {
+            asked = self.step(exam, Action::Commit, waiting);
+        }
+        match (told, asked) {
+            (Err(told), Err(asked)) => bail!("{told:#}; {asked:#}"),
+            (told, asked) => told.and(asked).map(|_| ()),
+        }
     }
 
-    fn step(&self, exam: &mut Exam, action: Action, waiting: &mut bool) -> Result<()> {
+    /// Gives what was done, in words.
+    fn step(&self, exam: &mut Exam, action: Action, waiting: &mut bool) -> Result<String> {
         let doing = match action {
             Action::Start => "Starting",
             Action::Acquire => "Acquiring",
             Action::Store => "Storing",
             Action::Complete => "Completing",
             Action::Discontinue => "Discontinuing",
+            Action::Notify => "Telling the RIS",
             Action::Commit => "Requesting commitment",
             Action::Finish => "Finishing",
+            Action::Print(_) => "Printing",
+            Action::Export => "Exporting",
         };
         self.reporter.send(Update::Doing(self.id, doing));
-        let ris = self.route.ris.as_ref().map(Remote::peer);
+        let ris = self.route.steps().map(Remote::peer);
         let archive = self
             .route
             .archive
@@ -985,11 +1210,32 @@ impl Steps<'_> {
                 *waiting = true;
                 format!("commitment requested from {}", archive.name)
             }
-            Action::Finish => return Ok(()), // not a step
+            Action::Notify => {
+                let ris = self.route.availability();
+                let ris = ris.context("the RIS does not want to know what the PACS has")?;
+                exam.announce(&ris.peer(), &archive?.peer())?;
+                format!("{} told of {}", ris.name, objects(exam.announced))
+            }
+            Action::Print(index) => {
+                let printer = self.route.printers.get(index);
+                let printer = printer.context("this printer is not set up any more")?;
+                let printed = exam.print(&printer.peer()).context("printing failed")?;
+                let (images, films) = (
+                    counted(printed.images, "image"),
+                    counted(printed.films, "film"),
+                );
+                format!("{images} printed on {}, {films}", printer.name)
+            }
+            Action::Export => {
+                let folder = export_folder(&self.route.exports, exam);
+                exam.export(&folder).context("not exported")?;
+                format!("exported to {}", folder.display())
+            }
+            Action::Finish => String::new(), // not a step
         };
         self.reporter
             .log(format!("{}: {done}", name_of(exam)), false);
-        Ok(())
+        Ok(done)
     }
 }
 

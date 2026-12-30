@@ -95,3 +95,21 @@ fn older_settings_can_still_be_read() {
     config = Config::load(&dir).unwrap().unwrap();
     assert_eq!(config, Config::default());
 }
+
+/// Settings of an earlier version do not have the services that came later.
+#[test]
+fn settings_of_an_earlier_version_can_be_read() {
+    let dir = dir("config-earlier");
+    Config::default().save(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let written = std::fs::read_to_string(&path).unwrap();
+    let earlier = written.lines().filter(|line| {
+        !["availability", "printer", "reports", "templates"]
+            .iter()
+            .any(|name| line.starts_with(name))
+    });
+    std::fs::write(&path, earlier.collect::<Vec<_>>().join("\n")).unwrap();
+    let config = Config::load(&dir).unwrap().unwrap();
+    assert_eq!(config, Config::default());
+    assert!(config.peers.iter().all(|p| !p.availability && !p.printer));
+}

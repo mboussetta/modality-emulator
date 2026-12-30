@@ -89,13 +89,19 @@ pub fn kind_of(code: &str) -> &'static Kind {
     KINDS.iter().find(|k| k.code == code).unwrap_or(&OTHER)
 }
 
-/// Waveforms, presentation states, structured reports and documents are not images.
+/// Waveforms, presentation states, reports and documents are not images; nor are surfaces, eye
+/// measurements and protocols, or the registrations and radiotherapy plans that come with images.
 pub(crate) fn is_image(sop_class: &str) -> bool {
+    const GROUPS: [&str; 9] = [
+        "9.", "11.", "68.", "78.", "79.", "80.", "88.", "104.", "200.",
+    ];
+    const OTHERS: [&str; 15] = [
+        "66", "66.1", "66.2", "66.3", "66.5", "66.6", "67", "77.1.5.3", "481.3", "481.4", "481.5",
+        "481.6", "481.7", "481.8", "481.9",
+    ];
     let class = sop_class.strip_prefix("1.2.840.10008.5.1.4.1.1.");
     !class.is_some_and(|class| {
-        ["9.", "11.", "88.", "104."]
-            .iter()
-            .any(|group| class.starts_with(group))
+        OTHERS.contains(&class) || GROUPS.iter().any(|group| class.starts_with(group))
     })
 }
 

@@ -798,3 +798,29 @@ fn the_command_line_program_lists_the_worklist_and_stores_files() {
     assert_eq!(cli(&["store", &pacs, file]).0, 0);
     assert_eq!(cli(&["store", &pacs, file, "no-such-file"]).0, 1);
 }
+
+/// The RIS must not look for objects that the archive does not have.
+#[test]
+fn the_ris_is_told_only_of_what_was_stored() {
+    let (sender, told) = channel();
+    let ris = fake_peer(move |command, data| {
+        sender.send(data.unwrap()).unwrap();
+        vec![(response(command, 0).unwrap(), None)]
+    });
+    let mut exam = Exam::create(&dir("exam-told"), "CT1", worklist_item("ISO_IR 192", "A^B"));
+    let exam = exam.as_mut().unwrap();
+    exam.start(None).unwrap();
+    exam.acquire(3).unwrap();
+    exam.images[0].state = ImageState::Stored;
+    exam.images[2].state = ImageState::Committed;
+    exam.announce(&peer("RIS", ris), &peer("PACS", 1)).unwrap();
+    let told = told.recv().unwrap();
+    let series = item(&told, tags::REFERENCED_SERIES_SEQUENCE);
+    let objects = series.get(tags::REFERENCED_SOP_SEQUENCE).unwrap();
+    let uids = objects.items().unwrap().iter();
+    let uids: Vec<String> = uids
+        .map(|o| text(o, tags::REFERENCED_SOP_INSTANCE_UID))
+        .collect();
+    let stored = [0, 2].map(|i: usize| exam.images[i].sop_instance.clone());
+    assert_eq!(uids, stored);
+}

@@ -15,9 +15,12 @@ use dicom_object::{FileMetaTableBuilder, open_file};
 use serde::{Deserialize, Serialize};
 
 use crate::dimse::{Dataset, Operation};
+use crate::print::{self, Printed};
 use crate::scp::{Event, is_uid};
 use crate::scu::{self, Peer};
-use crate::{modality, mpps};
+use crate::{media, modality, mpps};
+
+const STEP: &str = uids::MODALITY_PERFORMED_PROCEDURE_STEP;
 
 /// The states of a performed procedure step, and one for before it exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,9 @@ pub struct Exam {
     /// Storage commitment requests without an answer.
     #[serde(default)]
     transactions: Vec<String>,
+    /// How many stored objects the RIS has been told of.
+    #[serde(default)]
+    pub announced: usize,
     #[serde(skip)]
     dir: PathBuf,
     /// The worklist item.
@@ -115,7 +121,7 @@ pub fn unscheduled(modality: &str) -> Dataset {
 }
 
 /// The date and time as DICOM text.
-fn now() -> (String, String) {
+pub(crate) fn now() -> (String, String) {
     let now = chrono::Local::now();
     (
         now.format("%Y%m%d").to_string(),
@@ -186,6 +192,7 @@ impl Exam {
             told: false,
             ending: None,
             transactions: Vec::new(),
+            announced: 0,
             item,
         };
         fs::create_dir_all(&exam.dir)
@@ -294,7 +301,7 @@ impl Exam {
         self.save()?;
         if let Some(link) = link {
             let data = mpps::in_progress(self);
-            let verdict = scu::procedure_step(link, Operation::NCreate, &self.step_uid, &data)?;
+            let verdict = scu::tell(link, Operation::NCreate, STEP, &self.step_uid, &data)?;
             // 0111H: the RIS has it from an earlier attempt, for the UID is ours alone
             if !verdict.is_success() && verdict.status != 0x0111 {
                 if !again {
@@ -476,7 +483,7 @@ impl Exam {
         if let (Some(link), Some(ending)) = (link, &self.ending) {
             let completed = state == StepState::Completed;
             let data = mpps::ended(self, completed, &ending.date, &ending.time);
-            let verdict = scu::procedure_step(link, Operation::NSet, &self.step_uid, &data)?;
+            let verdict = scu::tell(link, Operation::NSet, STEP, &self.step_uid, &data)?;
             // "may no longer be updated": the RIS has recorded the earlier attempt
             let known = again && (verdict.status, verdict.error_id) == (0x0110, 0xA710);
             if !verdict.is_success() && !known {
@@ -556,6 +563,40 @@ impl Exam {
         }
         self.save()?;
         Ok(true)
+    }
+
+    /// Instance Availability Notification: tells the RIS which objects the archive can give to
+    /// whoever asks for them.
+    pub fn announce(&mut self, ris: &Peer, archive: &Peer) -> Result<()> {
+        let count = self.safe();
+        ensure!(count > 0, "the archive has no objects to tell the RIS of");
+        let class = uids::INSTANCE_AVAILABILITY_NOTIFICATION;
+        let data = mpps::availability(self, &archive.ae_title);
+        let link = scu::connect_for(&self.station, ris, class)?;
+        let verdict = scu::tell(link, Operation::NCreate, class, &new_uid(), &data)?;
+        ensure!(
+            verdict.is_success(),
+            "the RIS refused the availability with status {:04X}H",
+            verdict.status
+        );
+        self.announced = count;
+        self.save()
+    }
+
+    /// Prints the images: the first frame of each, and only of those that say "SIMULATED".
+    pub fn print(&self, printer: &Peer) -> Result<Printed> {
+        let images = self.printable().map(|i| self.file(i));
+        print::print(&self.station, printer, &images.collect::<Vec<_>>())
+    }
+
+    pub fn printable(&self) -> impl Iterator<Item = &Image> {
+        let images = self.images.iter();
+        images.filter(|i| modality::is_image(&i.sop_class) && !i.unmarked)
+    }
+
+    /// Writes the objects and their DICOMDIR in a new folder, to copy onto a CD or USB stick.
+    pub fn export(&self, to: &Path) -> Result<()> {
+        media::write(self, to)
     }
 
     /// How many objects the archive has.

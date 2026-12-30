@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks one usual exam of every modality with dciodvfy, the DICOM object validator of dicom3tools.
+# Checks one usual exam of every modality, and its export for a CD, with dciodvfy, the DICOM object validator of dicom3tools.
 # Needs Docker. Warnings are shown; errors fail.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,7 +28,12 @@ docker run --rm --network none -v "$PWD/target/tmp:/t:ro" modemu-dciodvfy bash -
             fi
             if grep -q "^Error" /tmp/one || ! [ -s /tmp/one ]; then failed=1; fi
             cat /tmp/one >>/tmp/report
-        done < <(find "$exam" -name "*.dcm" ! -name worklist.dcm)
+        done < <(find "$exam" -name "*.dcm" ! -name worklist.dcm -o -name DICOMDIR)
+        # every object that the DICOMDIR lists is there
+        disc=$(dirname "$(find "$exam" -name DICOMDIR)")
+        listed=$(cd "$disc" && dcdirdmp DICOMDIR 2>&1 | sed -n "s/.*-> *//p" | tr "\\\\" / | sort)
+        [ -n "$listed" ] && [ "$listed" = "$(cd "$disc" && ls DICOM/* | sort)" ] ||
+            { echo "the DICOMDIR lists other files than there are"; failed=1; }
         [ $files -gt 0 ] || { echo "no files"; failed=1; }
         sort /tmp/report | uniq -c | sort -rn
     done

@@ -9,10 +9,11 @@ images to a production system.
 
 ## Status
 
-Phases 0 to 4 are complete; phase 5 is next. The application and the command-line program run full
-exams (worklist, MPPS, storage, storage commitment) for 22 kinds of equipment. They are tested
-against DCMTK and dcm4chee, and the objects pass `dciodvfy`, with one exception for OPT that
-`tests/dciodvfy.sh` explains. The screens have been checked on Linux only.
+Phases 0 to 5 are complete; phase 6 is next. The application and the command-line program run full
+exams (worklist, MPPS, storage, storage commitment) for 22 kinds of equipment. They also find and copy
+studies of an archive, tell a RIS what is available, print, and write a folder for a CD. They are tested
+against DCMTK, dcm4chee and pynetdicom, and the objects pass `dciodvfy`, with one exception for OPT
+that `tests/dciodvfy.sh` explains. The screens have been checked on Linux only.
 
 | Phase | Scope | Done |
 |---|---|---|
@@ -21,7 +22,7 @@ against DCMTK and dcm4chee, and the objects pass `dciodvfy`, with one exception 
 | 2 | Exam workflow | 7 of 7 |
 | 3 | User interface, first modalities | 12 of 12 |
 | 4 | All modalities | 15 of 15 |
-| 5 | Further services | 0 of 4 |
+| 5 | Further services | 4 of 4 |
 | 6 | Security and compression | 0 of 3 |
 | 7 | Release | 0 of 4 |
 
@@ -77,6 +78,7 @@ Needs Rust 1.95 or later.
 cargo run               # start the application
 cargo test              # run the tests
 cargo test -- --include-ignored   # also exchange messages with DCMTK (needs it in /usr/bin)
+                                  # and pynetdicom (needs it in Python 3)
 tests/dcm4chee/run.sh   # full exams against a dcm4chee in Docker; "run.sh down" removes it
 tests/dciodvfy.sh       # check the objects of every modality with dciodvfy, in Docker
 cargo build --release   # optimised build, in target/release/
@@ -100,6 +102,11 @@ Settings from an earlier version keep their stations: add each new kind with one
 | Discontinue an exam | 1: **Discontinue** |
 | Try again after a failure | 1: **Finish**, or the same step again when going step by step |
 | Ask for the worklist again | 1, or F5 |
+| See earlier studies of a patient of the worklist | 1: **Priors** |
+| Copy one of them to this computer | 1 more: **Get** or **Move** |
+| Look for any study | 1: **Archive**; then type and press Enter |
+| Print an exam | 1: **Print** |
+| Write an exam and its DICOMDIR to a folder | 1: **Export** |
 | Turn the reports of a station off | 2: **Settings**, its **Report** box |
 | Send your own files from a station | 2: **Settings**, its last field; then paste the path |
 
@@ -110,12 +117,28 @@ Settings from an earlier version keep their stations: add each new kind with one
   patients: the application then asks before it sends an exam there.
 - For commitment results, the PACS must know the station's AE title, this computer's address and the
   port in the settings (11113), unless it answers on the same association.
+- **Archive** opens with the studies of today. Type a patient ID, an accession number or a name, family
+  name first; it looks for all three.
+- **Get** copies a study over the connection that asks for it (C-GET). **Move** has the archive send it to
+  the station (C-MOVE), so the archive must know that AE title, this computer's address and the port in the
+  settings. Get takes uncompressed objects only; use Move if it says that some failed.
+- **A study that you copy may be of a real patient.** The application asks first if the archive is not
+  marked as a test system. Copies stay in the `received` folder until you delete them.
+- **Print** appears once a system is marked as a **Printer** in the settings. It prints the first frame of
+  each image, up to 20 on a film. Compressed images, and your own files that do not say "SIMULATED" in
+  their pixels, are not printed. If the printer stops halfway, the exam says how many images are out.
+- **Export** writes a new folder in `exports`, with a DICOMDIR, as on the CD that a patient gets. The exam
+  says where. Copy what is in it to the top of a CD or USB stick. The files have the patient of the exam.
+  Your own radiotherapy plans, presentation states and the like cannot be exported, nor an exam with one.
+- Tick **Availability (RIS)** for a RIS that wants to know which objects the archive has (Instance
+  Availability Notification). The exam then tells it after the storage.
 - A station that sends your own files has "(files)" next to its kind.
 - The log has states and UIDs, never a patient's name or ID.
 
 Settings, exams and received objects are in `~/.local/share/modality-emulator` on Linux and
 `%LOCALAPPDATA%\modality-emulator` on Windows. Set `MODALITY_EMULATOR_DIR` to use another folder. The
-exams there have **the patient data of the worklist**; delete their folders when you no longer need them.
+exams there, and what is in `exports`, have **the patient data of the worklist**, and `received` that of the
+archive. Delete them when you no longer need them.
 
 ## Command line
 
@@ -133,7 +156,8 @@ exam with `--accession`, `--modality` or `--date`.
 
 It starts the exam, makes the images and the report, sends them, completes the exam and waits for the archive to
 commit to keeping them. If the images cannot be stored, the exam is still completed, so that the
-order does not stay in progress, but the exit code is 1.
+order does not stay in progress, but the exit code is 1. The same goes for a printer or a RIS that refuses its
+part: the rest is still done, and the last line names what failed.
 
 - A peer is written `AE@host:port`. Steps without a peer are left out.
 - `--station` is the emulator's AE title (default `MODALITY`). Only the exams scheduled for it are
@@ -146,14 +170,24 @@ order does not stay in progress, but the exit code is 1.
 - `--discontinue` stops the exam instead of completing it.
 - For `--commit`, the archive must know the station's AE title, address and `--listen` port, unless it
   answers on the same association.
+- `--notify` tells a RIS which objects the archive has, `--print` prints the images, and `--export` writes
+  them with a DICOMDIR to a new folder.
 
-Three more commands do a single step:
+More commands do a single step:
 
 ```sh
 modality-emulator-cli echo PACS@192.0.2.20:11112 --station CT1
 modality-emulator-cli worklist RIS@192.0.2.10:11112 --station CT1
 modality-emulator-cli store PACS@192.0.2.20:11112 image.dcm --station CT1    # sends files as they are
+modality-emulator-cli print PRINTER@192.0.2.30:104 image.dcm --station CT1    # prints them as they are
+modality-emulator-cli query PACS@192.0.2.20:11112 --patient-id SIM-0001 --station CT1
+modality-emulator-cli get PACS@192.0.2.20:11112 --study 1.2.3 --station CT1
+modality-emulator-cli move PACS@192.0.2.20:11112 --study 1.2.3 --station CT1 --listen 11113
 ```
+
+`query` lists studies, the series of a study (`--study`) or the objects of a series (`--series`). `get` and
+`move` copy them to `received/`, whoever the patient is: use them with test systems only. `move` counts what
+arrived, and fails if that is less than the archive says it sent.
 
 `--help` lists every option. The exit code is 0 for success, 1 for a failure and 2 for wrong
 arguments. The output has states, UIDs, accession numbers and your file paths, but never a patient's
@@ -228,10 +262,10 @@ A box is ticked only once the task has been verified, not when its code is writt
 
 ### Phase 5: Further services
 
-- [ ] Query/Retrieve (C-FIND, C-MOVE, C-GET)
-- [ ] Instance Availability Notification
-- [ ] Print, greyscale and colour
-- [ ] DICOMDIR export
+- [x] Query/Retrieve (C-FIND, C-MOVE, C-GET)
+- [x] Instance Availability Notification
+- [x] Print, greyscale and colour
+- [x] DICOMDIR export
 
 ### Phase 6: Security and compression
 

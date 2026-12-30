@@ -435,6 +435,14 @@ where
         }
     }
 
+    /// Confirms the reports that came while waiting for an answer, for peers that count on it.
+    pub(crate) fn confirm_reports(&mut self) -> Result<()> {
+        while let Some(report) = self.early.pop_front() {
+            self.send(report.context_id, &response(&report.command, 0)?, None)?;
+        }
+        Ok(())
+    }
+
     fn read(&mut self) -> Result<Option<Message>> {
         let Connection {
             association,

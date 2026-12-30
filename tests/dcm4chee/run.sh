@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs full exams against a throwaway dcm4chee archive: worklist, MPPS, storage and storage
-# commitment. Needs Docker, curl and jq, and about 1.5 GB of free memory.
+# commitment, and gets one of them back. Needs Docker, curl and jq, and about 1.5 GB of free memory.
 #
 #   tests/dcm4chee/run.sh          start the archive if needed, run, leave it up for the next run
 #   tests/dcm4chee/run.sh down     remove the archive and everything in it
@@ -114,6 +114,23 @@ for usual in CT:21 MR:20 CR:1 DX:2 MG:5 IO:1 PX:1 RF:2 XA:2 US:3 IVUS:1 ECG:2 EP
         jq -r --arg modality $modality '"\(length) \(any(.["00080060"].Value[0] == $modality))"')"
     ended COMPLETED
 done
+
+echo "--- a study is found and copied back, with the report"
+schedule q "ISO_IR 192" "SIMULATED^PRIOR"
+exam q --images 3
+cli query "DCM4CHEE@$dicom" --station CT1 --accession "A${run}q" | tee "$work/query.log"
+same "the study is found, without a name" "CT\\SR A${run}q 4 $study" \
+    "$(tail -n +2 "$work/query.log" | cut -f2- | tr '\t' ' ' | sed 's/^SR\\CT/CT\\SR/')"
+same "its series" 2 "$(cli query "DCM4CHEE@$dicom" --station CT1 --study "$study" | tail -n +2 | wc -l)"
+series=$(cli query "DCM4CHEE@$dicom" --station CT1 --study "$study" | awk -F'\t' '$2 == "CT" {print $4}')
+same "the objects of one" 3 \
+    "$(cli query "DCM4CHEE@$dicom" --station CT1 --study "$study" --series "$series" | tail -n +2 | wc -l)"
+sent=$(cd "$(sed -n 's/^exam: \/\(.*\)/\1/p' "$work/q.log")" && ls 2.25.*.dcm)
+cli get "DCM4CHEE@$dicom" --station CT1 --study "$study" --dir "/$work/got"
+same "C-GET brings what was sent" "$sent" "$(ls "$work/got")"
+cli move "DCM4CHEE@$dicom" --station CT1 --study "$study" --listen $port --dir "/$work/moved"
+same "C-MOVE brings what was sent" "$sent" "$(ls "$work/moved")"
+if cli get "DCM4CHEE@$dicom" --station CT1 --study 2.25.1 --dir "/$work/none"; then fail "there is no such study"; fi
 
 echo "--- the images of the first exam, for another patient"
 mkdir "$work/templates"

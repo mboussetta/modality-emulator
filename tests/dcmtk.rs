@@ -1,5 +1,6 @@
-//! Exchanges with DCMTK, an independent implementation, in both directions.
-//! Run with `cargo test -- --include-ignored`. Needs DCMTK in /usr/bin.
+//! Exchanges with DCMTK, an independent implementation, in both directions; and with pynetdicom,
+//! for what DCMTK does not have. Run with `cargo test -- --include-ignored`. Needs DCMTK in
+//! /usr/bin, and a python3 with pynetdicom.
 mod common;
 use common::*;
 
@@ -12,8 +13,12 @@ use std::time::Duration;
 use dicom_core::VR;
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, open_file};
+use modality_emulator::archive::{self, Keys, Selection};
+use modality_emulator::modality::KINDS;
+use modality_emulator::print::{Printed, print};
 use modality_emulator::scp::Event;
 use modality_emulator::scu::{self, Query};
+use modality_emulator::workflow::{Exam, unscheduled};
 
 fn run(program: &str, args: &[&str]) {
     // Absolute: pynetdicom installs programs with the same names.
@@ -38,6 +43,15 @@ impl Server {
     }
 
     fn start(program: &str, args: &[&str]) -> Self {
+        Self::launch(|port| {
+            let mut command = Command::new(format!("/usr/bin/{program}"));
+            command.args(args).arg(port.to_string());
+            command
+        })
+    }
+
+    /// Starts what `command` makes for a free port.
+    fn launch(command: impl Fn(u16) -> Command) -> Self {
         // Below the range that systems hand out for port 0, which the other tests use.
         static PORT: AtomicU16 = AtomicU16::new(0);
         let port = loop {
@@ -48,11 +62,9 @@ impl Server {
                 break port;
             }
         };
-        let child = Command::new(format!("/usr/bin/{program}"))
-            .args(args)
-            .arg(port.to_string())
-            .spawn()
-            .unwrap();
+        let mut command = command(port);
+        let program = command.get_program().to_owned();
+        let child = command.spawn().unwrap();
         let mut server = Server(child, port);
         for _ in 0..600 {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -60,11 +72,11 @@ impl Server {
             }
             assert!(
                 server.0.try_wait().unwrap().is_none(),
-                "{program} has stopped"
+                "{program:?} has stopped"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("{program} did not start");
+        panic!("{program:?} did not start");
     }
 }
 
@@ -282,4 +294,225 @@ fn we_query_a_dcmtk_worklist() {
     assert_eq!(find("CT1", "20200102", None).len(), 3);
     assert_eq!(find("CT2", "20200102", None).len(), 0);
     assert_eq!(find("CT1", "20200103", None).len(), 0);
+}
+
+/// An archive that knows CT1, at the port of our listener.
+fn dcmqrscp(root: &Path, listener: u16) -> Server {
+    let (config, area) = (root.join("dcmqrscp.cfg"), root.join("area"));
+    std::fs::create_dir(&area).unwrap();
+    let text = format!(
+        "MaxPDUSize = 16384\nMaxAssociations = 16\n\
+         HostTable BEGIN\nct1 = (CT1, 127.0.0.1, {listener})\nHostTable END\n\
+         VendorTable BEGIN\nVendorTable END\n\
+         AETable BEGIN\nARCHIVE {} RW (9, 1024mb) ANY\nAETable END\n",
+        area.display()
+    );
+    std::fs::write(&config, text).unwrap();
+    Server::start("dcmqrscp", &["-c", config.to_str().unwrap()])
+}
+
+#[test]
+#[ignore = "needs DCMTK"]
+fn we_find_and_retrieve_from_dcmtk() {
+    let root = dir("tk-archive");
+    let (from, got, moved) = (root.join("from"), root.join("got"), root.join("moved"));
+    std::fs::create_dir(&from).unwrap();
+    let (listener, _events) = listener(&moved);
+    let server = dcmqrscp(&root, listener.port());
+    let archive = peer("ARCHIVE", server.1);
+    let files = [ct(&from, "2.25.1"), ct(&from, "2.25.2")];
+    for result in scu::store("CT1", &archive, &files).unwrap() {
+        assert_eq!(result.unwrap(), 0);
+    }
+
+    let some = |text: &str| Some(text.to_owned());
+    let find = |keys: &Keys| archive::find("CT1", &archive, keys).unwrap();
+    for keys in [
+        Keys {
+            patient_id: some("SIM-0001"),
+            ..Keys::default()
+        },
+        Keys {
+            patient_name: some("SIMULATED*"),
+            ..Keys::default()
+        },
+    ] {
+        let studies = find(&keys);
+        assert_eq!(studies.len(), 1, "{keys:?}");
+        assert_eq!(text(&studies[0], tags::STUDY_INSTANCE_UID), "2.25.100");
+        assert_eq!(text(&studies[0], tags::PATIENT_NAME), "SIMULATED^Élodie");
+    }
+    let mut keys = Keys {
+        patient_id: some("SOMEBODY"),
+        ..Keys::default()
+    };
+    assert!(find(&keys).is_empty());
+    keys.study = some("2.25.100");
+    let series = find(&keys);
+    assert_eq!(text(&series[0], tags::SERIES_INSTANCE_UID), "2.25.101");
+    keys.series = some("2.25.101");
+    assert_eq!(find(&keys).len(), 2);
+
+    let mut what = Selection {
+        study: "2.25.100".into(),
+        ..Selection::default()
+    };
+    let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+    let result = archive::get("CT1", &archive, &what, &got).unwrap();
+    assert_eq!((result.done, result.failed, count(&got)), (2, 0, 2));
+    let result = archive::move_to("CT1", &archive, &what, "CT1").unwrap();
+    assert_eq!((result.done, result.failed, count(&moved)), (2, 0, 2));
+    for file in &files {
+        let name = file.file_name().unwrap();
+        for kept in [got.join(name), moved.join(name)] {
+            assert_eq!(*open_file(file).unwrap(), *open_file(kept).unwrap());
+        }
+    }
+    let error = archive::move_to("CT1", &archive, &what, "ELSEWHERE").unwrap_err();
+    assert!(format!("{error:#}").contains("ELSEWHERE"), "{error:#}");
+    what.series = some("2.25.101");
+    what.image = some("2.25.2");
+    let one = root.join("one");
+    assert_eq!(archive::get("CT1", &archive, &what, &one).unwrap().done, 1);
+    what.study = "2.25.999".into();
+    assert!(archive::get("CT1", &archive, &what, &one).is_err());
+}
+
+/// An exam with everything that its kind usually has.
+fn exam(root: &Path, modality: &str) -> Exam {
+    let mut exam = Exam::create(root, "ST1", unscheduled(modality)).unwrap();
+    exam.start(None).unwrap();
+    exam.acquire_usual(true, None).unwrap();
+    exam
+}
+
+/// dcmprscp keeps each film as a "stored print", and each image that is on it.
+#[test]
+#[ignore = "needs DCMTK"]
+fn we_print_on_a_dcmtk_printer() {
+    let root = dir("tk-print");
+    let spool = root.join("database");
+    std::fs::create_dir(&spool).unwrap();
+    let server = Server::launch(|port| {
+        let config = root.join("dcmpstat.cfg");
+        let text = format!(
+            "[[GENERAL]]\n[DATABASE]\nDirectory = {0}\n[PRINT]\nDirectory = {0}\n\
+             [[COMMUNICATION]]\n[P]\nAetitle = PRINTER\nDescription = test\n\
+             Hostname = localhost\nPort = {port}\nType = LOCALPRINTER\n\
+             DisplayFormat = 1,1\\1,2\\2,2\\2,3\\3,4\\4,5\nMaxPDU = 32768\n",
+            spool.display()
+        );
+        std::fs::write(&config, text).unwrap();
+        let mut command = Command::new("/usr/bin/dcmprscp");
+        command.arg("-c").arg(config).args(["-p", "P"]);
+        command.current_dir(&root);
+        command
+    });
+    let exam = exam(&root, "CT"); // 20 images, and a report that is not printed
+    let printed = exam.print(&peer("PRINTER", server.1)).unwrap();
+    assert_eq!((printed.images, printed.films), (20, 1));
+    let names = std::fs::read_dir(&spool).unwrap();
+    let names: Vec<String> = names
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let count = |start: &str| names.iter().filter(|n| n.starts_with(start)).count();
+    assert_eq!((count("SP_"), count("HG_")), (1, 20), "{names:?}");
+}
+
+/// tests/scp.py checks what it gets, and says what that was.
+#[test]
+#[ignore = "needs pynetdicom"]
+fn pynetdicom_takes_our_prints_and_notifications() {
+    let root = dir("py-scp");
+    let log = root.join("log");
+    let server = Server::launch(|port| {
+        let mut command = Command::new("python3");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scp.py");
+        command.arg(script).arg(port.to_string());
+        command.stdout(std::fs::File::create(&log).unwrap());
+        command
+    });
+    let scp = peer("SCP", server.1);
+    let said = || {
+        let lines = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, "").unwrap();
+        lines
+    };
+    let files = |exam: &Exam| -> Vec<_> {
+        let count = exam.printable().count();
+        (0..count).map(|i| exam.image_path(i)).collect()
+    };
+    // more than fit on one film, and in colour
+    let (mr, us) = (exam(&root, "MR"), exam(&root, "ES"));
+    let mut all = files(&mr);
+    all.extend(files(&mr).into_iter().take(1));
+    all.extend(files(&us));
+    let printed = print("CT1", &scp, &all).unwrap();
+    assert_eq!(
+        printed,
+        Printed {
+            images: 22,
+            films: 3
+        }
+    );
+    let said_of_prints = said();
+    let count = |what: &str| said_of_prints.matches(what).count();
+    assert_eq!(count("WRONG"), 0, "{said_of_prints}");
+    assert_eq!((count("SESSION 1"), count("DELETE")), (2, 2));
+    assert_eq!((count("FILM STANDARD\\4,5"), count("PRINT")), (1, 3));
+    assert_eq!((count("grey"), count("colour")), (21, 1));
+
+    for kind in &KINDS {
+        let exam = self::exam(&root, kind.code);
+        let images = exam.printable().count();
+        assert_eq!(
+            images > 0,
+            !["ECG", "EPS", "HD", "DOC"].contains(&kind.code)
+        );
+        if images > 0 {
+            let printed = exam.print(&scp).unwrap();
+            assert_eq!(printed.images, images, "{}", kind.code);
+        }
+        assert!(!said().contains("WRONG"), "{}", kind.code);
+    }
+
+    let store = dir("py-scp-store");
+    let (listener, _events) = listener(&store);
+    let (ris, _seen) = hospital(Hospital::default());
+    let mut exam = Exam::create(&root, "ST1", unscheduled("CT")).unwrap();
+    exam.start(Some(&peer("RIS", ris))).unwrap(); // so that there is a step to refer to
+    exam.acquire_usual(true, None).unwrap();
+    exam.store(&peer("CT1", listener.port())).unwrap();
+    exam.announce(&scp, &peer("PACS", 1)).unwrap();
+    assert_eq!(
+        said().trim_start_matches('\0').trim(),
+        "AVAILABLE 21 at PACS, steps: 1"
+    );
+    assert_eq!(exam.announced, 21);
+}
+
+#[test]
+#[ignore = "needs DCMTK"]
+fn dcmtk_reads_our_dicomdir() {
+    let root = dir("tk-media");
+    let to = root.join("disc");
+    exam(&root, "US").export(&to).unwrap();
+    run("dcmdump", &["+E", to.join("DICOMDIR").to_str().unwrap()]);
+    // reads it, checks it, and adds a file to it
+    let extra = ct(&root, "2.25.1");
+    let name = to.join("DICOM").join("EXTRA");
+    std::fs::copy(extra, &name).unwrap();
+    run(
+        "dcmmkdir",
+        &[
+            "+A",
+            "+I",
+            "-Pgp",
+            "+D",
+            to.join("DICOMDIR").to_str().unwrap(),
+            "+id",
+            to.to_str().unwrap(),
+            "DICOM/EXTRA",
+        ],
+    );
 }

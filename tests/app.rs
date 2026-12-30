@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dicom_dictionary_std::tags;
-use modality_emulator::app::{Action, App};
+use modality_emulator::app::{Action, App, Purpose, Way};
 use modality_emulator::config::{Config, Remote};
-use modality_emulator::dimse::Operation;
+use modality_emulator::dimse::{Operation, response};
 use modality_emulator::workflow::StepState;
 
 fn open(dir: &Path) -> App {
@@ -209,6 +209,7 @@ fn other_than_test_systems_are_sent_to_only_after_a_confirmation() {
     let (port, seen) = hospital(Hospital::default());
     let mut config = config(port);
     config.peers[1].test_system = false;
+    config.peers[1].printer = true;
     let mut app = app("app-confirm", &config);
     operations(&seen);
 
@@ -234,6 +235,15 @@ fn other_than_test_systems_are_sent_to_only_after_a_confirmation() {
     assert_eq!(app.exams[0].stored, 21);
     app.perform(id, Action::Finish);
     assert!(app.question().is_none(), "asked once for each exam");
+    settle(&mut app);
+
+    // to print there is something else than to send there
+    app.perform(id, Action::Print(0));
+    assert_eq!(app.question().unwrap().2, Purpose::Print);
+    app.answer(true);
+    settle(&mut app);
+    app.perform(id, Action::Print(0));
+    assert!(app.question().is_none());
     settle(&mut app);
 
     // unless it is another system by now
@@ -378,8 +388,8 @@ fn a_ris_that_may_be_real_is_asked_about_too() {
     let mut app = app("app-real-ris", &config);
     operations(&seen);
     app.run_order(0, true);
-    let (systems, exam) = app.question().unwrap();
-    assert_eq!(systems, ["RIS"]);
+    let (systems, exam, purpose) = app.question().unwrap();
+    assert_eq!((systems, purpose), (vec!["RIS"], Purpose::Send));
     assert_eq!(exam, "SECRET NAME, Thorax");
     settle(&mut app);
     assert!(operations(&seen).is_empty());
@@ -499,4 +509,254 @@ fn every_station_gets_its_worklist() {
         .filter(|l| l.text.contains("in the worklist"));
     assert_eq!(answers.count(), config.stations.len());
     assert_eq!(app.worklist.len(), 1);
+}
+
+#[test]
+fn a_ris_that_wants_to_know_hears_what_the_archive_has() {
+    let (port, seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    config.peers[0].availability = true;
+    let mut app = app("app-availability", &config);
+    operations(&seen);
+    app.run_order(0, false);
+    wait(&mut app, "not committed", |app| {
+        app.exams[0].committed == 21
+    });
+    settle(&mut app);
+    let [create, store, set, commit] = FULL;
+    assert_eq!(operations(&seen), [create, store, set, create, commit]);
+    assert!(app.exams[0].offers().is_empty(), "it is told once");
+
+    app.refresh();
+    settle(&mut app);
+    app.run_order(0, true);
+    settle(&mut app);
+    for action in [Action::Acquire, Action::Store, Action::Complete] {
+        app.perform(app.exams[0].id, action);
+        settle(&mut app);
+    }
+    assert_eq!(app.exams[0].offers()[0], Action::Notify);
+    operations(&seen);
+    app.perform(app.exams[0].id, Action::Notify);
+    settle(&mut app);
+    assert_eq!(operations(&seen), [create]);
+    assert_eq!(app.exams[0].offers(), [Action::Commit]);
+}
+
+/// The archive has to take charge even if the RIS has no use for the notice.
+#[test]
+fn a_refused_notice_is_said_and_stops_nothing() {
+    let (ris, _asked) = hospital(Hospital {
+        status: |field| {
+            if field == Operation::NCreate as u16 {
+                0x0110
+            } else {
+                0
+            }
+        },
+        ..Hospital::default()
+    });
+    let (pacs, _stored) = hospital(Hospital::default());
+    let mut config = config(ris);
+    config.peers[0].mpps = false;
+    config.peers[0].availability = true;
+    config.peers[1].port = pacs;
+    let mut app = app("app-availability-refused", &config);
+    app.run_order(0, false);
+    wait(&mut app, "not committed", |app| {
+        app.exams.first().is_some_and(|e| e.committed == 21)
+    });
+    settle(&mut app);
+    assert_eq!(app.exams[0].offers(), [Action::Finish]);
+    let error = app.exams[0].error.as_ref().unwrap();
+    assert!(error.contains("the RIS refused the availability with status 0110H"));
+}
+
+#[test]
+fn an_exam_is_printed_and_exported() {
+    let (port, seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    let mut app = app("app-print", &config);
+    app.run_order(0, false);
+    wait(&mut app, "not committed", |app| {
+        app.exams[0].committed == 21
+    });
+    settle(&mut app);
+    let id = app.exams[0].id;
+    assert_eq!(app.exams[0].extras(), [Action::Export], "no printer yet");
+    config.peers.push(Remote {
+        printer: true,
+        port,
+        ..Remote::new("PRINTER")
+    });
+    app.apply(config.clone()).unwrap();
+    settle(&mut app);
+    assert_eq!(app.exams[0].extras(), [Action::Print(0), Action::Export]);
+    operations(&seen);
+    app.perform(id, Action::Print(0));
+    settle(&mut app);
+    let exam = &app.exams[0];
+    assert!(exam.error.is_none(), "{:?}", exam.error);
+    assert!(operations(&seen).contains(&(Operation::NGet as u16)));
+    let note = exam.note.as_ref().unwrap();
+    assert_eq!(note, "20 images printed on PRINTER, 1 film");
+
+    // one after the other in the same second, each in a folder of its own
+    for _ in 0..2 {
+        app.perform(id, Action::Export);
+        settle(&mut app);
+        assert!(app.exams[0].error.is_none(), "{:?}", app.exams[0].error);
+    }
+    let exports = std::fs::read_dir(app.dir().join("exports")).unwrap();
+    let exports: Vec<_> = exports.map(|e| e.unwrap().path()).collect();
+    assert_eq!(exports.len(), 2);
+    for path in &exports {
+        assert!(path.join("DICOMDIR").is_file());
+        assert!(!path.display().to_string().contains("SECRET"));
+    }
+    assert!(app.exams[0].note.as_ref().unwrap().contains("exports"));
+
+    config.peers[2].test_system = false;
+    app.apply(config).unwrap();
+    settle(&mut app);
+    app.perform(id, Action::Print(0));
+    let (systems, _, purpose) = app.question().unwrap();
+    assert_eq!((systems, purpose), (vec!["PRINTER"], Purpose::Print));
+}
+
+#[test]
+fn the_archive_is_searched_by_what_the_user_has() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut app = app("app-search", &config(port));
+    let uids = |app: &App| -> Vec<String> {
+        let search = app.search.as_ref().unwrap();
+        assert!(!search.asking && search.error.is_none());
+        search.found.iter().map(|s| s.uid.clone()).collect()
+    };
+    for (text, expected) in [
+        ("SIM-0001", &["2.25.902", "2.25.901"][..]), // the latest first
+        ("OLD3", &["2.25.903"]),
+        (" SECRET NAME ", &["2.25.902", "2.25.903", "2.25.901"]),
+        ("NOBODY", &[]),
+        ("", &[]), // the studies of today
+    ] {
+        app.search("CT1", text);
+        settle(&mut app);
+        assert_eq!(uids(&app), expected, "{text}");
+    }
+    app.priors(0);
+    settle(&mut app);
+    assert_eq!(uids(&app), ["2.25.902", "2.25.901"]);
+    let study = &app.search.as_ref().unwrap().found[0];
+    assert_eq!(study.patient, "SECRET NAME");
+    assert_eq!(study.date, "2019-03-04 09:15");
+    assert_eq!((&*study.modality, &*study.objects), ("CT, SR", "1"));
+    let log = log(&app);
+    for secret in ["SECRET", "SIM-0001", "OLD1"] {
+        assert!(!log.contains(secret), "{secret}: {log}");
+    }
+}
+
+#[test]
+fn a_study_is_retrieved_both_ways() {
+    let (port, _seen) = hospital(Hospital::default());
+    let mut config = config(port);
+    let mut app = app("app-retrieve", &config);
+    let result = |app: &App| app.search.as_ref().unwrap().found[0].result.clone();
+    app.priors(0);
+    settle(&mut app);
+    app.retrieve(0, Way::Get);
+    settle(&mut app);
+    assert_eq!(result(&app), Some(Ok("1 object received".into())));
+    assert!(app.dir().join("received/2.25.5.dcm").is_file());
+    app.retrieve(0, Way::Move);
+    settle(&mut app);
+    assert_eq!(
+        result(&app),
+        Some(Ok("1 object sent here by the archive".into()))
+    );
+
+    // it may be of a real patient
+    config.peers[1].test_system = false;
+    app.apply(config).unwrap();
+    settle(&mut app);
+    app.priors(0);
+    settle(&mut app);
+    app.retrieve(0, Way::Get);
+    let (systems, _, purpose) = app.question().unwrap();
+    assert_eq!((systems, purpose), (vec!["PACS"], Purpose::Retrieve));
+    app.answer(false);
+    assert!(!app.is_busy() && result(&app).is_none());
+    app.retrieve(0, Way::Get);
+    app.answer(true);
+    settle(&mut app);
+    assert_eq!(result(&app), Some(Ok("1 object received".into())));
+}
+
+#[test]
+fn an_archive_that_does_not_answer_is_said_where_it_was_asked() {
+    let mut app = app("app-search-silent", &config(1));
+    app.search("ECG1", "SIM-0001");
+    settle(&mut app);
+    let search = app.search.as_ref().unwrap();
+    assert!(search.found.is_empty() && search.error.is_some());
+}
+
+/// The archive would send it to a port where nobody listens.
+#[test]
+fn nothing_is_moved_here_without_a_listener() {
+    let (port, seen) = hospital(Hospital::default());
+    let taken = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let mut config = config(port);
+    config.listen_port = taken.local_addr().unwrap().port();
+    let mut app = app("app-move-port", &config);
+    app.priors(0);
+    settle(&mut app);
+    operations(&seen);
+    app.retrieve(0, Way::Move);
+    settle(&mut app);
+    let result = app.search.as_ref().unwrap().found[0].result.clone();
+    assert!(result.unwrap().unwrap_err().contains("cannot receive"));
+    assert!(operations(&seen).is_empty());
+}
+
+/// The studies of one patient must not show up under the search for another.
+#[test]
+fn a_late_answer_does_not_replace_that_of_a_newer_search() {
+    let (port, _seen) = hospital(Hospital::default());
+    let slow = fake_peer(|command, _| {
+        std::thread::sleep(Duration::from_millis(300));
+        let late = study("2.25.999", "20190102", "SIM-0009", "LATE");
+        vec![
+            (response(command, 0xFF00).unwrap(), Some(late)),
+            (response(command, 0).unwrap(), None),
+        ]
+    });
+    let mut config = config(port);
+    config.peers.push(Remote {
+        port: slow,
+        ..Remote::new("SLOW")
+    });
+    config.stations[1].pacs = "SLOW".into();
+    let mut app = app("app-search-late", &config);
+    app.search("ECG1", "SIM-0009");
+    app.search("CT1", "OLD3");
+    settle(&mut app);
+    let search = app.search.as_ref().unwrap();
+    assert_eq!((search.found.len(), &*search.found[0].uid), (1, "2.25.903"));
+}
+
+#[test]
+fn a_study_without_a_usable_uid_is_not_offered() {
+    let (port, _seen) = hospital(Hospital {
+        studies: vec![
+            study("", "20190102", "SIM-0001", "OLD1"),
+            study("*", "20190102", "SIM-0001", "OLD2"),
+        ],
+        ..Hospital::default()
+    });
+    let mut app = app("app-search-uid", &config(port));
+    app.search("CT1", "SIM-0001");
+    settle(&mut app);
+    assert!(app.search.as_ref().unwrap().found.is_empty());
 }
