@@ -2,7 +2,7 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <!-- The same UpgradeCode for ever: by it an installer finds the version that is there. -->
   <Product Id="*" UpgradeCode="eb05f495-e690-4418-9931-d9bd271d1321" Name="DICOM Modality Emulator"
-           Version="$(var.version)" Manufacturer="FireThunder" Language="1033">
+           Version="$(var.version)" Manufacturer="Mounir BOUSSETTA" Language="1033">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
              Description="Emulates DICOM imaging equipment, to test a RIS or PACS"/>
     <!-- each build is another product to Windows, also with the same version -->
@@ -25,6 +25,7 @@
           <Component Id="Documents" Guid="f6388d8e-d963-4b42-9604-e9cbaeba63cb" Win64="yes">
             <File Id="Guide" Source="$(var.documents)/user-guide.html" KeyPath="yes"/>
             <File Id="Statement" Source="$(var.documents)/conformance-statement.html"/>
+            <File Id="Licence" Name="LICENSE.txt" Source="LICENSE"/>
             <File Id="Licences" Source="$(var.documents)/licences.html"/>
             <File Id="LicencesRust" Source="$(var.documents)/licences-rust.html"/>
             <File Id="LicencesMingw" Source="$(var.documents)/licences-mingw-w64.txt"/>
@@ -32,11 +33,11 @@
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
-        <Component Id="Shortcuts" Guid="66b968bf-f7c1-4f46-ad03-b4bf7fbefe78" Win64="yes">
+        <Component Id="Shortcuts" Guid="8a9e491c-aef0-4a4b-b32c-c6a9be83fec4" Win64="yes">
           <Shortcut Id="StartApplication" Name="DICOM Modality Emulator" Target="[INSTALLDIR]modality-emulator.exe"
                     WorkingDirectory="INSTALLDIR" Icon="icon.ico"/>
           <Shortcut Id="StartGuide" Name="DICOM Modality Emulator user guide" Target="[INSTALLDIR]user-guide.html"/>
-          <RegistryValue Root="HKLM" Key="Software\FireThunder\DICOM Modality Emulator" Name="shortcuts"
+          <RegistryValue Root="HKLM" Key="Software\Mounir BOUSSETTA\DICOM Modality Emulator" Name="shortcuts"
                          Type="integer" Value="1" KeyPath="yes"/>
         </Component>
       </Directory>

@@ -78,8 +78,9 @@ Your settings and exams stay, and they hold patient data. They are in
 
 ### Documents and licences
 
-This guide, the conformance statement and the licences of the libraries (`licences.html`) are installed
-with the programs: in `C:\Program Files\DICOM Modality Emulator` on Windows, and in
+The emulator is by Mounir BOUSSETTA, under the MIT licence. That licence (`LICENSE.txt` on Windows, `copyright` on
+Linux), this guide, the conformance statement and the licences of the libraries (`licences.html`) are
+installed with the programs: in `C:\Program Files\DICOM Modality Emulator` on Windows, and in
 `/usr/share/doc/modality-emulator` with the `.deb`. For the AppImage, run it with
 `--appimage-extract`, then look in `squashfs-root/usr/share/doc/modality-emulator`.
 
@@ -570,4 +571,3 @@ that folder too.
 - TLS needs 1.3, or 1.2 with ECDHE and AES-GCM.
 - This computer does not check user names. Kerberos, SAML and JWT are not supported.
 - DICOMweb, Unified Procedure Step (UPS) and fault injection are not available.
-- The installer and the Windows programs have been checked in Wine, not yet on Windows itself.

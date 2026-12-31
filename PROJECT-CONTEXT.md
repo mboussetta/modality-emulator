@@ -119,7 +119,7 @@ Windows with MinGW. It also makes the packages. No test runs on Windows itself: 
 
 For a new version, change `version` in `Cargo.toml` (the packages take it from there), and the file names and
 versions in `README.md` and `docs/`. Never change the `UpgradeCode` in the `.wxs`: by it the installer finds the
-old version. The packages are not signed. A library with a licence that `packaging/about.toml` does not list
+old version. The packages are not signed. Publisher: Mounir BOUSSETTA; licence: MIT (`LICENSE`). A library with a licence that `packaging/about.toml` does not list
 stops the packaging: look at it before adding it.
 
 ## Conventions

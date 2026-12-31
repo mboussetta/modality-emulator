@@ -2,6 +2,8 @@
 
 Product: DICOM Modality Emulator, version 1.0.0
 
+Publisher: Mounir BOUSSETTA
+
 DICOM Modality Emulator is a test tool. It is not a medical device. Do not use it for diagnosis or for the care of patients. The objects that it generates are synthetic.
 
 ## 1 Conformance statement overview

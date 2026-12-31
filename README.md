@@ -14,8 +14,7 @@ run full exams (worklist, MPPS, storage, storage commitment) for 22 kinds of equ
 find and copy studies of an archive, tell a RIS what is available, print, and write a folder for a
 CD. Connections can be encrypted, and images compressed without loss. They are tested against DCMTK,
 dcm4chee and pynetdicom, and the objects pass `dciodvfy`, with one exception for OPT that
-`tests/dciodvfy.sh` explains. The installer and the Windows programs have been checked in Wine, not
-yet on Windows itself.
+`tests/dciodvfy.sh` explains. The installer and the programs have been checked on Windows too.
 
 | Phase | Scope | Done |
 |---|---|---|
@@ -64,8 +63,8 @@ programs send and accept.
 | Debian 12, Ubuntu 22.04, or later | `modality-emulator_1.0.0_amd64.deb` |
 | Other Linux | `modality-emulator-1.0.0-x86_64.AppImage` |
 
-Each has the application, the command-line program, these two documents and the licences of the
-libraries.
+Each has the application, the command-line program, these two documents, its licence and
+those of the libraries.
 
 ## Build and run
 
@@ -177,3 +176,7 @@ Out of scope: DICOMweb, UPS and fault injection.
 ## More
 
 [PROJECT-CONTEXT.md](PROJECT-CONTEXT.md) covers the architecture, conventions and domain terms.
+
+## Licence
+
+MIT, copyright 2026 Mounir BOUSSETTA: see [LICENSE](LICENSE). The licences of the libraries come with the packages.

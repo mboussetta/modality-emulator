@@ -4,6 +4,8 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Emulates DICOM imaging modalities: worklist, MPPS, storage, storage commitment"
+authors = ["Mounir BOUSSETTA"]
+license = "MIT"
 publish = false
 default-run = "modality-emulator"
 

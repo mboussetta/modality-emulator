@@ -36,9 +36,9 @@ install -D -m 644 --target-directory "$doc" target/package/documents/user-guide.
     target/package/documents/conformance-statement.html target/package/documents/licences.html \
     target/package/documents/licences-rust.html
 cat > "$doc/copyright" <<END
-DICOM Modality Emulator, by FireThunder.
+DICOM Modality Emulator. The licences of the libraries in the programs are in licences.html.
 
-The licences of the libraries in the programs are in licences.html.
+$(cat LICENSE)
 END
 
 # the window finds these libraries only when it starts, so nothing else would name them
@@ -49,7 +49,7 @@ cat > "$deb/DEBIAN/control" <<END
 Package: modality-emulator
 Version: $version
 Architecture: amd64
-Maintainer: FireThunder
+Maintainer: Mounir BOUSSETTA
 Installed-Size: $(du -sk "$tree" | cut -f1)
 Section: science
 Priority: optional
